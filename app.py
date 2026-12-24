@@ -319,25 +319,60 @@ def round_to_krx_tick(price):
     return int(round(price / tick) * tick)
 
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+
+
 @st.cache_data(ttl=3600)
 def get_krx_list():
-    return fdr.StockListing("KRX")
+    def _fetch():
+        return fdr.StockListing("KRX")
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            future = ex.submit(_fetch)
+            df = future.result(timeout=8)
+            if df is not None and not df.empty:
+                return df
+    except (FuturesTimeoutError, Exception):
+        pass
+
+    # KRX 접속 지연/차단 시 즉시 화면이 열리도록 하는 주요 종목 백업 목록
+    fallback = [
+        {"Code": "005930", "Name": "삼성전자", "Market": "KOSPI", "Marcap": 0, "Amount": 0},
+        {"Code": "000660", "Name": "SK하이닉스", "Market": "KOSPI", "Marcap": 0, "Amount": 0},
+        {"Code": "035420", "Name": "NAVER", "Market": "KOSPI", "Marcap": 0, "Amount": 0},
+        {"Code": "035720", "Name": "카카오", "Market": "KOSPI", "Marcap": 0, "Amount": 0},
+        {"Code": "005380", "Name": "현대차", "Market": "KOSPI", "Marcap": 0, "Amount": 0},
+        {"Code": "000270", "Name": "기아", "Market": "KOSPI", "Marcap": 0, "Amount": 0},
+        {"Code": "373220", "Name": "LG에너지솔루션", "Market": "KOSPI", "Marcap": 0, "Amount": 0},
+        {"Code": "207940", "Name": "삼성바이오로직스", "Market": "KOSPI", "Marcap": 0, "Amount": 0},
+        {"Code": "068270", "Name": "셀트리온", "Market": "KOSPI", "Marcap": 0, "Amount": 0},
+        {"Code": "247540", "Name": "에코프로비엠", "Market": "KOSDAQ", "Marcap": 0, "Amount": 0},
+    ]
+    return pd.DataFrame(fallback)
 
 
 @st.cache_data(ttl=1800)
 def get_market_index_data(start_date: str):
     out = {}
+
+    def _fetch_one(ticker):
+        return fdr.DataReader(ticker, start_date)
+
     for m_key, ticker in [("KOSPI", "KS11"), ("KOSDAQ", "KQ11")]:
         try:
-            idx_df = fdr.DataReader(ticker, start_date)
-            if not idx_df.empty and len(idx_df) >= 25:
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                idx_df = ex.submit(_fetch_one, ticker).result(timeout=6)
+            if idx_df is not None and not idx_df.empty and len(idx_df) >= 25:
                 idx_df = idx_df.copy()
                 idx_df["MA20"] = idx_df["Close"].rolling(20).mean()
                 idx_df["Bullish"] = idx_df["Close"] >= idx_df["MA20"]
                 out[m_key] = idx_df
-        except Exception:
+        except (FuturesTimeoutError, Exception):
             pass
     return out
+
+
 
 
 def is_market_bullish(market_name: str, index_dict: dict, ref_date=None) -> bool:
