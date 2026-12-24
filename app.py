@@ -23,11 +23,12 @@ try:
 except ImportError:
     WS_AVAILABLE = False
 
-# 1. 페이지 기본 설정 및 .env 경로 고정
+# 1. 페이지 기본 설정 (모바일을 위해 사이드바 기본 접힘)
 st.set_page_config(
-    page_title="한국 주식 통합 분석기 (KIS 실시간 + 고승률 타점)",
+    page_title="한국 주식 통합 분석기 (모바일 MTS + 고승률 타점)",
     page_icon="📈",
     layout="wide",
+    initial_sidebar_state="collapsed",
 )
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -242,7 +243,7 @@ def start_kis_websocket(code):
     t.start()
 
 
-# 화이트 모드 CSS
+# 화이트 모드 + 모바일 반응형 CSS
 st.markdown(
     """
 <style>
@@ -276,6 +277,18 @@ st.markdown(
         white-space: normal !important;
         overflow: visible !important;
         text-overflow: unset !important;
+    }
+    /* 모바일(갤럭시 폴드 접은 화면 등) 최적화 */
+    @media (max-width: 768px) {
+        .block-container {
+            padding-top: 1.2rem !important;
+            padding-left: 0.6rem !important;
+            padding-right: 0.6rem !important;
+        }
+        h1 { font-size: 1.35rem !important; }
+        div[data-testid="stMetric"] { padding: 6px 8px !important; }
+        div[data-testid="stMetricLabel"] p { font-size: 11px !important; }
+        div[data-testid="stMetricValue"] { font-size: 15px !important; }
     }
 </style>
 """,
@@ -313,7 +326,6 @@ def get_krx_list():
     return fdr.StockListing("KRX")
 
 
-# --- [신규] KOSPI / KOSDAQ 지수 20일선 필터 데이터 캐싱 ---
 @st.cache_data(ttl=1800)
 def get_market_index_data(start_date: str):
     out = {}
@@ -331,7 +343,6 @@ def get_market_index_data(start_date: str):
 
 
 def is_market_bullish(market_name: str, index_dict: dict, ref_date=None) -> bool:
-    """해당 시장 지수가 20일선 위인지 판별 (데이터 없으면 True 반환)"""
     m_key = "KOSDAQ" if "KOSDAQ" in str(market_name).upper() else "KOSPI"
     idx_df = index_dict.get(m_key)
     if idx_df is None or idx_df.empty:
@@ -354,7 +365,6 @@ def get_cross_points(series_a, series_b):
     return up_cross, down_cross
 
 
-# --- [개선] 3대 실전 타점 판별 함수 (ATR 기반 손절/익절 + 다중 컨플루언스) ---
 def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: bool = True) -> dict | None:
     if df is None or len(df) < 65:
         return None
@@ -381,7 +391,6 @@ def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: boo
     prev_stoch_k = float(prev["Stoch_K"]) if pd.notna(prev["Stoch_K"]) else 50.0
     prev_stoch_d = float(prev["Stoch_D"]) if pd.notna(prev["Stoch_D"]) else 50.0
 
-    # 과열 함정 필터
     if chg_today >= 12.0 or disparity_20 >= 110.0 or (stoch_k >= 80.0 and rsi >= 70.0):
         return None
 
@@ -397,7 +406,6 @@ def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: boo
     stop_loss = round_to_krx_tick(close - atr * 2.0) if use_atr else round_to_krx_tick(float(df["Low"].iloc[-5:].min()) * 0.98)
     target_price = round_to_krx_tick(close * 1.06)
 
-    # 1. 눌림목 (60일선 상승 추세 필터 추가)
     is_uptrend = (close > ma20) and (close > ma60) and (ma60 >= ma60_prev * 0.995)
     hma_turn_up = bool((not prev["HMA_Up"]) and curr["HMA_Up"]) if pd.notna(prev["HMA_Up"]) and pd.notna(curr["HMA_Up"]) else False
     near_support = (
@@ -425,7 +433,6 @@ def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: boo
             stop_loss = round_to_krx_tick(min(ma20, float(df["Low"].iloc[-5:].min())) * 0.98)
             target_price = round_to_krx_tick(max(float(df["High"].iloc[-60:].max()), close * 1.09))
 
-    # 2. POC돌파
     poc_break = (prev_close <= poc_high) and (close > poc_high) and (close > open_p)
     macd_good = (
         pd.notna(curr["MACD"]) and pd.notna(prev["MACD"])
@@ -443,7 +450,6 @@ def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: boo
             stop_loss = round_to_krx_tick(poc_price * 0.97)
             target_price = round_to_krx_tick(close * 1.12)
 
-    # 3. 낙폭반등
     dd_20 = float(curr["Drawdown_20"]) if pd.notna(curr["Drawdown_20"]) else 0.0
     bb_rebound = pd.notna(curr["BB_Lower"]) and pd.notna(prev["BB_Lower"]) and prev_close <= float(prev["BB_Lower"]) and close > float(curr["BB_Lower"])
     rsi_oversold_turn = (rsi <= 35) and (rsi > float(prev["RSI"])) if pd.notna(prev["RSI"]) else False
@@ -488,7 +494,6 @@ def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: boo
     }
 
 
-# --- [개선] 3대 타점 백테스팅 함수 (지수필터 + ATR + 분할익절/본전스탑) ---
 def run_entry_timing_backtest(
     df_ind: pd.DataFrame,
     market_name: str,
@@ -516,7 +521,6 @@ def run_entry_timing_backtest(
         if i - last_entry_idx < cooldown_days:
             continue
 
-        # 1) 지수(20일선) 필터 체크
         if use_market_filter and not is_market_bullish(market_name, index_dict, ref_date=df_ind.index[i]):
             continue
 
@@ -537,9 +541,8 @@ def run_entry_timing_backtest(
 
         stop_loss = res["stop_loss"]
         target_price = res["target_price"]
-        half_tp_price = round_to_krx_tick(entry_price * 1.05)  # +5% 분할 익절 기준가
+        half_tp_price = round_to_krx_tick(entry_price * 1.05)
 
-        # 갭상승/갭하락 보정
         if entry_price >= target_price:
             target_price = round_to_krx_tick(entry_price * 1.06)
             stop_loss = min(stop_loss, round_to_krx_tick(entry_price * 0.96))
@@ -564,7 +567,7 @@ def run_entry_timing_backtest(
 
             if use_partial_tp and (not partial_taken) and day_high >= half_tp_price:
                 partial_taken = True
-                active_stop = entry_price  # 본전 보호(Trailing Stop)
+                active_stop = entry_price
 
             if day_high >= target_price:
                 exit_price = target_price
@@ -628,7 +631,6 @@ def run_entry_timing_backtest(
     return trades, summary, by_type_df
 
 
-# --- [100점 만점 스코어링 함수] ---
 def calculate_stock_score(df: pd.DataFrame, investor_df: pd.DataFrame = None, price_info: dict = None) -> dict:
     if df is None or len(df) < 60:
         return {"total_score": 0, "reasons": "데이터 부족", "stop_loss": 0, "target_price": 0, "rsi": 50.0, "vol_ratio": 0.0, "disparity_20": 100.0}
@@ -956,7 +958,6 @@ def add_technical_indicators(df, params):
     df["MACD_Signal"] = df["MACD"].ewm(span=params["macd_sig"], adjust=False).mean()
     df["MACD_Hist"] = df["MACD"] - df["MACD_Signal"]
 
-    # ATR(14) 추가 (변동성 기반 손절/익절용)
     prev_close = close.shift(1)
     tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
     df["ATR"] = tr.rolling(14).mean()
@@ -1060,12 +1061,25 @@ def evaluate_rebound_signals(df):
     return signals, {"MACD": curr["MACD"], "MACD_Signal": curr["MACD_Signal"], "ADX": curr["ADX"], "Plus_DI": curr["Plus_DI"], "Minus_DI": curr["Minus_DI"], "Stoch_K": curr["Stoch_K"], "Stoch_D": curr["Stoch_D"], "RSI": curr["RSI"], "RSI_Signal": curr["RSI_Signal"], "Drawdown_20": curr["Drawdown_20"], "Low_3": curr["Low_3"], "Vol_Ratio5": curr["Vol_Ratio5"]}
 
 
-def render_plotly_with_full_crosshair(fig, height=2100):
-    html_str = fig.to_html(include_plotlyjs="cdn", full_html=False, config={"responsive": True})
+# --- [모바일 터치 십자선 + 툴바 초기화 + 스크롤 줌 해제] ---
+def render_plotly_with_full_crosshair(fig, height=1350):
+    html_str = fig.to_html(
+        include_plotlyjs="cdn",
+        full_html=False,
+        config={
+            "responsive": True,
+            "scrollZoom": False,
+            "displayModeBar": True,
+            "displaylogo": False,
+            "modeBarButtonsToRemove": [
+                "select2d", "lasso2d", "autoScale2d", "zoomIn2d", "zoomOut2d"
+            ],
+        },
+    )
     custom_html = f"""
-    <div id="chart-wrap" style="position:relative; width:100%; height:{height}px;">
+    <div id="chart-wrap" style="position:relative; width:100%; height:{height}px; touch-action:pan-y;">
         {html_str}
-        <div id="full-vline" style="position:absolute;top:0;bottom:0;width:1px;border-left:1px dashed #475569;pointer-events:none;display:none;z-index:9999;"></div>
+        <div id="full-vline" style="position:absolute;top:0;bottom:0;width:1px;border-left:1px dashed #334155;pointer-events:none;display:none;z-index:9999;"></div>
         <div id="full-hline" style="position:absolute;left:0;right:0;height:1px;border-top:1px dotted #94a3b8;pointer-events:none;display:none;z-index:9998;"></div>
     </div>
     <script>
@@ -1073,20 +1087,40 @@ def render_plotly_with_full_crosshair(fig, height=2100):
             const wrap = document.getElementById('chart-wrap');
             const vline = document.getElementById('full-vline');
             const hline = document.getElementById('full-hline');
-            wrap.addEventListener('mousemove', function(e) {{
+
+            function moveCrosshair(clientX, clientY) {{
                 const rect = wrap.getBoundingClientRect();
-                const x = e.clientX - rect.left;
-                const y = e.clientY - rect.top;
+                const x = clientX - rect.left;
+                const y = clientY - rect.top;
                 if (x >= 0 && x <= rect.width && y >= 0 && y <= rect.height) {{
-                    vline.style.display = 'block'; hline.style.display = 'block';
-                    vline.style.left = x + 'px'; hline.style.top = y + 'px';
-                }} else {{
-                    vline.style.display = 'none'; hline.style.display = 'none';
+                    vline.style.display = 'block';
+                    hline.style.display = 'block';
+                    vline.style.left = x + 'px';
+                    hline.style.top = y + 'px';
                 }}
+            }}
+
+            function hideCrosshair() {{
+                vline.style.display = 'none';
+                hline.style.display = 'none';
+            }}
+
+            wrap.addEventListener('mousemove', function(e) {{
+                moveCrosshair(e.clientX, e.clientY);
             }});
-            wrap.addEventListener('mouseleave', function() {{
-                vline.style.display = 'none'; hline.style.display = 'none';
-            }});
+            wrap.addEventListener('mouseleave', hideCrosshair);
+
+            wrap.addEventListener('touchstart', function(e) {{
+                if (e.touches && e.touches.length > 0) {{
+                    moveCrosshair(e.touches[0].clientX, e.touches[0].clientY);
+                }}
+            }}, {{ passive: true }});
+
+            wrap.addEventListener('touchmove', function(e) {{
+                if (e.touches && e.touches.length > 0) {{
+                    moveCrosshair(e.touches[0].clientX, e.touches[0].clientY);
+                }}
+            }}, {{ passive: true }});
         }})();
     </script>
     """
@@ -1105,7 +1139,7 @@ def render_live_header(code, name, market, marcap, fallback_close, fallback_diff
         if not WS_AVAILABLE:
             status_badge = "<span style='font-size:12px; background:#fee2e2; color:#b91c1c; padding:2px 8px; border-radius:999px;'>websocket-client 미설치</span>"
         elif not (KIS_APP_KEY and KIS_APP_SECRET):
-            status_badge = "<span style='font-size:12px; background:#fef3c7; color:#b45309; padding:2px 8px; border-radius:999px;'>.env에 KIS API 키 미설정 (종가 기준)</span>"
+            status_badge = "<span style='font-size:12px; background:#fef3c7; color:#b45309; padding:2px 8px; border-radius:999px;'>KIS API 키 미설정 (종가 기준)</span>"
         elif mgr["error"]:
             status_badge = f"<span style='font-size:12px; background:#fee2e2; color:#b91c1c; padding:2px 8px; border-radius:999px;'>WS 오류: {mgr['error'][:25]}</span>"
         else:
@@ -1113,18 +1147,18 @@ def render_live_header(code, name, market, marcap, fallback_close, fallback_diff
     chg_color = "#e53935" if diff > 0 else ("#1e88e5" if diff < 0 else "#424242")
     chg_sign = "▲" if diff > 0 else ("▼" if diff < 0 else "-")
     st.markdown(f"""
-    <div style="display:flex; align-items:baseline; gap:14px; padding:6px 0 10px 0; border-bottom:2px solid #e8edf2; margin-bottom:14px; flex-wrap:wrap;">
-        <span style="font-size:28px; font-weight:800; color:#111827;">{name}</span>
-        <span style="font-size:15px; color:#6b7280;">{code} · {market} · 시총 {marcap:,}억</span>
+    <div style="display:flex; align-items:baseline; gap:10px; padding:4px 0 8px 0; border-bottom:2px solid #e8edf2; margin-bottom:10px; flex-wrap:wrap;">
+        <span style="font-size:24px; font-weight:800; color:#111827;">{name}</span>
+        <span style="font-size:13px; color:#6b7280;">{code} · {market} · 시총 {marcap:,}억</span>
         {status_badge}
-        <span style="font-size:26px; font-weight:800; color:{chg_color}; margin-left:auto;">{price:,}원</span>
-        <span style="font-size:16px; font-weight:700; color:{chg_color};">{chg_sign} {abs(diff):,} ({rate:+.2f}%)</span>
+        <span style="font-size:22px; font-weight:800; color:{chg_color}; margin-left:auto;">{price:,}원</span>
+        <span style="font-size:14px; font-weight:700; color:{chg_color};">{chg_sign} {abs(diff):,} ({rate:+.2f}%)</span>
     </div>
     """, unsafe_allow_html=True)
 
 
 # --- 화면 구성 ---
-st.title("📈 한국 주식 통합 분석기 (KIS 실시간 + 고승률 타점)")
+st.title("📈 한국 주식 통합 분석기")
 df_krx = get_krx_list()
 index_start = (datetime.now() - timedelta(days=365 * 3)).strftime("%Y-%m-%d")
 market_indices = get_market_index_data(index_start)
@@ -1216,16 +1250,14 @@ with st.sidebar:
         "stoch_d": int(stoch_d), "rsi_period": int(rsi_period), "rsi_sig": int(rsi_sig),
     }
 
-# --- 현재 지수 상태 배지 표시 ---
 kp_ok = is_market_bullish("KOSPI", market_indices)
 kq_ok = is_market_bullish("KOSDAQ", market_indices)
 st.caption(
-    f"🧭 **현재 시장 지수(20일선 기준):** "
-    f"KOSPI {'🟢 상승장' if kp_ok else '🔴 하락/조정장'} | "
-    f"KOSDAQ {'🟢 상승장' if kq_ok else '🔴 하락/조정장'}"
+    f"🧭 **현재 시장 지수(20일선):** "
+    f"KOSPI {'🟢 상승장' if kp_ok else '🔴 조정장'} | "
+    f"KOSDAQ {'🟢 상승장' if kq_ok else '🔴 조정장'}"
 )
 
-# --- 스캔 실행 ---
 if run_unified_btn:
     found = []
     chg_col = "ChangesRatio" if "ChangesRatio" in df_krx.columns else ("ChagesRatio" if "ChagesRatio" in df_krx.columns else None)
@@ -1299,7 +1331,7 @@ if run_unified_btn:
         st.caption(f"🔎 1차 필터 통과 후보: **{len(candidates)}개** | KIS REST API 토큰: **{'연결됨' if kis_token_ok else '미연결(수급대체 로직 사용)'}**")
 
         start_sc_day = (datetime.now() - timedelta(days=380)).strftime("%Y-%m-%d")
-        prog = st.progress(0, text="100점 스코어링 정밀 분석 중 (수급+추세+모멘텀)...")
+        prog = st.progress(0, text="100점 스코어링 정밀 분석 중...")
         total = len(candidates)
         all_scored = []
 
@@ -1412,7 +1444,7 @@ if run_unified_btn:
 if st.session_state["unified_results"] is not None:
     u_df = st.session_state["unified_results"]
     u_label = st.session_state["unified_mode_label"]
-    with st.expander(f"🔥 [{u_label}] 검색 결과 (총 {len(u_df)}개) — 행을 클릭하면 아래 차트가 바뀝니다", expanded=True):
+    with st.expander(f"🔥 [{u_label}] 검색 결과 (총 {len(u_df)}개) — 행 클릭 시 차트 변경", expanded=True):
         if not u_df.empty:
             u_event = st.dataframe(u_df, use_container_width=True, hide_index=True, on_select="rerun", selection_mode="single-row", key="unified_table")
             if u_event.selection.rows:
@@ -1421,7 +1453,7 @@ if st.session_state["unified_results"] is not None:
                     st.session_state["selected_target"] = clicked_name
                     st.rerun()
         else:
-            st.info(f"[{u_label}] 조건에 맞는 종목이 없습니다. 왼쪽 사이드바에서 조건(또는 지수 필터)을 완화해 보세요.")
+            st.info(f"[{u_label}] 조건에 맞는 종목이 없습니다. 왼쪽 사이드바에서 조건을 완화해 보세요.")
     st.divider()
 
 # --- 개별 종목 상세 분석 ---
@@ -1479,32 +1511,45 @@ if target:
 
     tab1, tab3, tab4, tab5, tab6 = st.tabs([
         "📉 1. MTS 통합 차트",
-        "📊 2. 기본적 분석 (DART 공시)",
+        "📊 2. 기본적 분석 (DART)",
         "🧠 3. 심리적 분석 (뉴스)",
-        "🧪 4. 100점 로직 백테스팅 (6개월)",
+        "🧪 4. 100점 백테스팅",
         "🎯 5. 3대 타점 백테스팅",
     ])
 
     with tab1:
-        ctrl1, ctrl2, ctrl3 = st.columns([1.0, 1.6, 3.4])
+        ctrl1, ctrl2 = st.columns([1.0, 2.2])
         with ctrl1:
             timeframe = st.radio("봉 주기", ["일", "주", "월"], horizontal=True, label_visibility="collapsed")
         with ctrl2:
-            period_label = st.radio("표시 기간", ["3개월", "6개월", "1년", "전체"], index=1, horizontal=True, label_visibility="collapsed")
-        with ctrl3:
-            show_opts = st.multiselect(
-                "보조 표시",
-                ["이평선(5·10·20·60)", "볼린저밴드", "HMA", "매물대(VP) 배경", "돌파 화살표", "과거 반등 지점"],
-                default=["이평선(5·10·20·60)", "볼린저밴드", "HMA", "매물대(VP) 배경", "돌파 화살표", "과거 반등 지점"],
+            period_label = st.radio(
+                "표시 기간",
+                ["1개월", "3개월", "6개월", "1년", "전체"],
+                index=2,
+                horizontal=True,
                 label_visibility="collapsed",
             )
+        show_opts = st.multiselect(
+            "보조 표시",
+            ["이평선(5·10·20·60)", "볼린저밴드", "HMA", "매물대(VP) 배경", "돌파 화살표", "과거 반등 지점"],
+            default=["이평선(5·10·20·60)", "볼린저밴드", "HMA", "매물대(VP) 배경", "돌파 화살표", "과거 반등 지점"],
+            label_visibility="collapsed",
+        )
 
         tf_ohlcv = resample_ohlcv(ohlcv, timeframe)
         tf_df = add_technical_indicators(tf_ohlcv, params) if len(tf_ohlcv) >= 30 else df_daily_ind.copy()
         tf_df, _ = analyze_past_rebound_patterns(tf_df, forward_days=5, target_pct=2.0)
 
         total_len = len(tf_df)
-        period_bars = ({"3개월": 65, "6개월": 125, "1년": 250, "전체": total_len}[period_label] if timeframe == "일" else ({"3개월": 13, "6개월": 26, "1년": 52, "전체": total_len}[period_label] if timeframe == "주" else {"3개월": 6, "6개월": 12, "1년": 24, "전체": total_len}[period_label]))
+        period_bars = (
+            {"1개월": 22, "3개월": 65, "6개월": 125, "1년": 250, "전체": total_len}[period_label]
+            if timeframe == "일"
+            else (
+                {"1개월": 5, "3개월": 13, "6개월": 26, "1년": 52, "전체": total_len}[period_label]
+                if timeframe == "주"
+                else {"1개월": 3, "3개월": 6, "6개월": 12, "1년": 24, "전체": total_len}[period_label]
+            )
+        )
         default_start = max(0, total_len - period_bars)
         default_end = total_len - 1
         x_labels = tf_df.index.strftime("%y-%m-%d")
@@ -1669,27 +1714,53 @@ if target:
                 fig.add_trace(go.Scatter(x=x_labels[r_up], y=(tf_df["RSI"][r_up] - 9.0).clip(lower=-4), mode="markers", name="RSI 시그널 상향", marker=dict(symbol="triangle-up", size=10, color="#e53935"), showlegend=False, hovertemplate="RSI 시그널 상향<extra></extra>"), row=6, col=1)
             if r_dn.any():
                 fig.add_trace(go.Scatter(x=x_labels[r_dn], y=(tf_df["RSI"][r_dn] + 9.0).clip(upper=104), mode="markers", name="RSI 시그널 하향", marker=dict(symbol="triangle-down", size=10, color="#1e88e5"), showlegend=False, hovertemplate="RSI 시그널 하향<extra></extra>"), row=6, col=1)
+
+        # 모바일 MTS 레이아웃: 상단 가로 범례(겹침 방지) + dragmode="pan"
         fig.update_layout(
-            height=2100,
+            height=1350,
             paper_bgcolor="#ffffff",
             plot_bgcolor="#ffffff",
             hovermode="x unified",
+            dragmode="pan",
             xaxis_rangeslider_visible=False,
-            margin=dict(l=12, r=70, t=90, b=20),  # t(상단 여백)를 35 -> 90으로 늘림
+            margin=dict(l=8, r=55, t=95, b=20),
             legend=dict(
                 orientation="h",
                 yanchor="bottom",
-                y=1.02,
+                y=1.01,
                 xanchor="left",
                 x=0,
-                font=dict(size=11),
-                entrywidth=120,        # 각 범례 칸의 최소 가로 너비(px) 고정 -> 겹침 방지!
+                font=dict(size=10),
+                entrywidth=110,
                 entrywidthmode="pixels",
             ),
+            showlegend=True,
         )
         for r in range(1, 7):
-            fig.update_xaxes(type="category", range=[default_start, default_end], matches="x", showgrid=True, gridcolor="#edf2f7", showspikes=False, row=r, col=1)
-            fig.update_yaxes(side="right", showgrid=True, gridcolor="#edf2f7", showspikes=False, row=r, col=1)
+            fig.update_xaxes(
+                type="category",
+                range=[default_start, default_end],
+                matches="x",
+                showgrid=True,
+                gridcolor="#edf2f7",
+                showspikes=True,
+                spikemode="across",
+                spikesnap="cursor",
+                spikedash="dash",
+                spikecolor="#64748b",
+                spikethickness=1,
+                row=r,
+                col=1,
+            )
+            fig.update_yaxes(
+                side="right",
+                showgrid=True,
+                gridcolor="#edf2f7",
+                showspikes=False,
+                fixedrange=True,
+                row=r,
+                col=1,
+            )
 
         fig.update_yaxes(range=[y_min_price, y_max_price], row=1, col=1)
         vol_max = float(visible_df["Volume"].max())
@@ -1699,7 +1770,7 @@ if target:
         fig.update_xaxes(tickangle=-45, row=6, col=1)
         fig.update_yaxes(range=[-5, 105], row=5, col=1)
         fig.update_yaxes(range=[-5, 105], row=6, col=1)
-        render_plotly_with_full_crosshair(fig, height=2100)
+        render_plotly_with_full_crosshair(fig, height=1350)
 
     with tab3:
         st.subheader("최근 DART 공시 (60일)")
@@ -1715,7 +1786,7 @@ if target:
             except Exception as e:
                 st.warning(f"DART 공시 조회 오류: {e}")
         else:
-            st.warning(".env 파일에 DART_API_KEY가 설정되어 있지 않습니다.")
+            st.warning("DART_API_KEY가 설정되어 있지 않습니다.")
 
     with tab4:
         st.subheader("최신 뉴스 및 투자 심리 간이 진단")
@@ -1749,11 +1820,11 @@ if target:
             st.markdown(f"- [{title_text}]({link})")
 
     with tab5:
-        st.subheader(f"🧪 {name} ({code}) — 100점 스코어링 로직 과거 6개월 백테스팅")
-        st.caption("※ 미래 참조 편향 방지를 위해 t일 종가로 점수를 계산하고, t+1일 시가에 매수하며 거래비용(0.25%)을 차감한 보수적 시뮬레이션입니다.")
+        st.subheader(f"🧪 {name} ({code}) — 100점 로직 백테스팅 (6개월)")
+        st.caption("※ t일 종가로 점수를 계산하고, t+1일 시가에 매수하며 거래비용(0.25%)을 차감합니다.")
         bt_c1, bt_c2 = st.columns(2)
         with bt_c1:
-            bt_thresh = st.slider("진입 기준 점수 (과거 수급 미제공으로 50~70점 권장)", 35, 80, 50, step=5, key="bt_thresh")
+            bt_thresh = st.slider("진입 기준 점수", 35, 80, 50, step=5, key="bt_thresh")
         with bt_c2:
             bt_hold = st.selectbox("최대 보유 기간(거래일)", [5, 10, 20], index=1, format_func=lambda x: f"{x}거래일", key="bt_hold")
 
@@ -1771,7 +1842,7 @@ if target:
 
     with tab6:
         st.subheader(f"🎯 {name} ({code}) — 고승률 3대 타점 백테스팅")
-        st.caption("※ 지수 20일선 필터, ATR 변동성 손절/익절, +5% 분할 익절 후 본전 보호(Trailing Stop)를 켜고 끄며 승률 변화를 비교해 보세요.")
+        st.caption("※ 지수 20일선 필터, ATR 변동성 손절/익절, +5% 분할 익절 후 본전 보호를 켜고 끄며 비교해 보세요.")
 
         opt1, opt2, opt3 = st.columns(3)
         with opt1:
