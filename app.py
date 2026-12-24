@@ -10,8 +10,6 @@ import FinanceDataReader as fdr
 import numpy as np
 import opendartreader
 import pandas as pd
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
@@ -281,11 +279,11 @@ st.markdown(
     /* 모바일(갤럭시 폴드 접은 화면 등) 최적화 */
     @media (max-width: 768px) {
         .block-container {
-            padding-top: 1.2rem !important;
-            padding-left: 0.6rem !important;
-            padding-right: 0.6rem !important;
+            padding-top: 1.1rem !important;
+            padding-left: 0.5rem !important;
+            padding-right: 0.5rem !important;
         }
-        h1 { font-size: 1.35rem !important; }
+        h1 { font-size: 1.3rem !important; }
         div[data-testid="stMetric"] { padding: 6px 8px !important; }
         div[data-testid="stMetricLabel"] p { font-size: 11px !important; }
         div[data-testid="stMetricValue"] { font-size: 15px !important; }
@@ -357,12 +355,6 @@ def is_market_bullish(market_name: str, index_dict: dict, ref_date=None) -> bool
         return bool(val) if pd.notna(val) else True
     except Exception:
         return True
-
-
-def get_cross_points(series_a, series_b):
-    up_cross = (series_a.shift(1) <= series_b.shift(1)) & (series_a > series_b)
-    down_cross = (series_a.shift(1) >= series_b.shift(1)) & (series_a < series_b)
-    return up_cross, down_cross
 
 
 def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: bool = True) -> dict | None:
@@ -1015,19 +1007,6 @@ def analyze_past_rebound_patterns(df, forward_days=5, target_pct=2.0):
     return d, {"total_cnt": total_cnt, "success_cnt": success_cnt, "win_rate": round((success_cnt / total_cnt * 100) if total_cnt > 0 else 0.0, 1), "avg_ret": round(float(np.mean(returns)) if total_cnt > 0 else 0.0, 2), "forward_days": forward_days}
 
 
-def add_hma_colored_traces(fig, plot_df, x_labels, hma_period=9, row=1, col=1):
-    hma_vals, hma_up = plot_df["HMA"], plot_df["HMA_Up"]
-    up_y, down_y = np.where(hma_up, hma_vals, np.nan), np.where(~hma_up, hma_vals, np.nan)
-    up_mask, down_mask = hma_up.fillna(False).to_numpy(), (~hma_up.fillna(False)).to_numpy()
-    for i in range(1, len(x_labels)):
-        if up_mask[i] and not up_mask[i - 1]:
-            up_y[i - 1] = hma_vals.iloc[i - 1]
-        if down_mask[i] and not down_mask[i - 1]:
-            down_y[i - 1] = hma_vals.iloc[i - 1]
-    fig.add_trace(go.Scatter(x=x_labels, y=up_y, mode="lines", name=f"HMA{hma_period}(상승)", line=dict(color="#00b050", width=2.2), connectgaps=False, hovertemplate=f"HMA{hma_period}(상승): %{{y:,.0f}}원<extra></extra>"), row=row, col=col)
-    fig.add_trace(go.Scatter(x=x_labels, y=down_y, mode="lines", name=f"HMA{hma_period}(하락)", line=dict(color="#0066ff", width=2.2), connectgaps=False, hovertemplate=f"HMA{hma_period}(하락): %{{y:,.0f}}원<extra></extra>"), row=row, col=col)
-
-
 def evaluate_rebound_signals(df):
     if len(df) < 60:
         return [], {}
@@ -1061,70 +1040,218 @@ def evaluate_rebound_signals(df):
     return signals, {"MACD": curr["MACD"], "MACD_Signal": curr["MACD_Signal"], "ADX": curr["ADX"], "Plus_DI": curr["Plus_DI"], "Minus_DI": curr["Minus_DI"], "Stoch_K": curr["Stoch_K"], "Stoch_D": curr["Stoch_D"], "RSI": curr["RSI"], "RSI_Signal": curr["RSI_Signal"], "Drawdown_20": curr["Drawdown_20"], "Low_3": curr["Low_3"], "Vol_Ratio5": curr["Vol_Ratio5"]}
 
 
-# --- [모바일 터치 십자선 + 툴바 초기화 + 스크롤 줌 해제] ---
-def render_plotly_with_full_crosshair(fig, height=1350):
-    html_str = fig.to_html(
-        include_plotlyjs="cdn",
-        full_html=False,
-        config={
-            "responsive": True,
-            "scrollZoom": False,
-            "displayModeBar": True,
-            "displaylogo": False,
-            "modeBarButtonsToRemove": [
-                "select2d", "lasso2d", "autoScale2d", "zoomIn2d", "zoomOut2d"
-            ],
-        },
-    )
-    custom_html = f"""
-    <div id="chart-wrap" style="position:relative; width:100%; height:{height}px; touch-action:pan-y;">
-        {html_str}
-        <div id="full-vline" style="position:absolute;top:0;bottom:0;width:1px;border-left:1px dashed #334155;pointer-events:none;display:none;z-index:9999;"></div>
-        <div id="full-hline" style="position:absolute;left:0;right:0;height:1px;border-top:1px dotted #94a3b8;pointer-events:none;display:none;z-index:9998;"></div>
-    </div>
-    <script>
-        (function() {{
-            const wrap = document.getElementById('chart-wrap');
-            const vline = document.getElementById('full-vline');
-            const hline = document.getElementById('full-hline');
+# --- [신규] 신한 SOL증권 MTS 스타일 TradingView Lightweight Charts 렌더러 ---
+def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show_opts: list = None, height: int = 560):
+    show_opts = show_opts or []
 
-            function moveCrosshair(clientX, clientY) {{
-                const rect = wrap.getBoundingClientRect();
-                const x = clientX - rect.left;
-                const y = clientY - rect.top;
-                if (x >= 0 && x <= rect.width && y >= 0 && y <= rect.height) {{
-                    vline.style.display = 'block';
-                    hline.style.display = 'block';
-                    vline.style.left = x + 'px';
-                    hline.style.top = y + 'px';
-                }}
-            }}
+    candles, volumes, ma5_d, ma10_d, ma20_d, ma60_d, bb_u_d, bb_l_d, hma_d = [], [], [], [], [], [], [], [], []
+    for ts, row in df.iterrows():
+        t_str = ts.strftime("%Y-%m-%d")
+        o, h, l, c, v = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"]), float(row["Volume"])
+        candles.append({"time": t_str, "open": round(o), "high": round(h), "low": round(l), "close": round(c)})
+        volumes.append({
+            "time": t_str,
+            "value": round(v),
+            "color": "rgba(229, 57, 53, 0.55)" if c >= o else "rgba(30, 136, 229, 0.55)",
+        })
+        if pd.notna(row["MA5"]):
+            ma5_d.append({"time": t_str, "value": round(float(row["MA5"]))})
+        if pd.notna(row["MA10"]):
+            ma10_d.append({"time": t_str, "value": round(float(row["MA10"]))})
+        if pd.notna(row["MA20"]):
+            ma20_d.append({"time": t_str, "value": round(float(row["MA20"]))})
+        if pd.notna(row["MA60"]):
+            ma60_d.append({"time": t_str, "value": round(float(row["MA60"]))})
+        if pd.notna(row["BB_Upper"]):
+            bb_u_d.append({"time": t_str, "value": round(float(row["BB_Upper"]))})
+        if pd.notna(row["BB_Lower"]):
+            bb_l_d.append({"time": t_str, "value": round(float(row["BB_Lower"]))})
+        if pd.notna(row["HMA"]):
+            hma_d.append({
+                "time": t_str,
+                "value": round(float(row["HMA"])),
+                "color": "#00b050" if bool(row["HMA_Up"]) else "#0066ff",
+            })
 
-            function hideCrosshair() {{
-                vline.style.display = 'none';
-                hline.style.display = 'none';
-            }}
+    total_bars = len(candles)
+    from_idx = max(0, total_bars - visible_bars)
+    show_ma = "이평선(5·10·20·60)" in show_opts
+    show_bb = "볼린저밴드" in show_opts
+    show_hma = "HMA" in show_opts
 
-            wrap.addEventListener('mousemove', function(e) {{
-                moveCrosshair(e.clientX, e.clientY);
-            }});
-            wrap.addEventListener('mouseleave', hideCrosshair);
+    html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+      <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+      <style>
+        body {{ margin: 0; padding: 0; background: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
+        #info-bar {{
+          display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center;
+          padding: 6px 8px; background: #f8fafc; border: 1px solid #e5e9f0; border-bottom: none;
+          border-radius: 8px 8px 0 0; font-size: 11px; color: #334155; min-height: 36px;
+        }}
+        .lbl {{ color: #64748b; margin-right: 2px; }}
+        .up {{ color: #e53935; font-weight: 700; }}
+        .dn {{ color: #1e88e5; font-weight: 700; }}
+        #chart-container {{ width: 100%; height: {height - 46}px; border: 1px solid #e5e9f0; border-radius: 0 0 8px 8px; }}
+      </style>
+    </head>
+    <body>
+      <div id="info-bar">
+        <span id="i-date" style="font-weight:700; color:#0f172a;">차트 봉을 터치하세요</span>
+        <span id="i-ohlc"></span>
+        <span id="i-vol"></span>
+        <span id="i-ma"></span>
+      </div>
+      <div id="chart-container"></div>
+      <script>
+        const candles = {json.dumps(candles)};
+        const volumes = {json.dumps(volumes)};
+        const ma5Data = {json.dumps(ma5_d)};
+        const ma10Data = {json.dumps(ma10_d)};
+        const ma20Data = {json.dumps(ma20_d)};
+        const ma60Data = {json.dumps(ma60_d)};
+        const bbUpperData = {json.dumps(bb_u_d)};
+        const bbLowerData = {json.dumps(bb_l_d)};
+        const hmaData = {json.dumps(hma_d)};
 
-            wrap.addEventListener('touchstart', function(e) {{
-                if (e.touches && e.touches.length > 0) {{
-                    moveCrosshair(e.touches[0].clientX, e.touches[0].clientY);
-                }}
-            }}, {{ passive: true }});
+        const container = document.getElementById('chart-container');
+        const chart = LightweightCharts.createChart(container, {{
+          width: container.clientWidth,
+          height: container.clientHeight,
+          layout: {{
+            background: {{ type: 'solid', color: '#ffffff' }},
+            textColor: '#334155',
+            fontSize: 11,
+          }},
+          grid: {{
+            vertLines: {{ color: '#f1f5f9' }},
+            horzLines: {{ color: '#f1f5f9' }},
+          }},
+          crosshair: {{
+            mode: LightweightCharts.CrosshairMode.Normal,
+          }},
+          rightPriceScale: {{
+            borderColor: '#e2e8f0',
+            scaleMargins: {{ top: 0.08, bottom: 0.25 }},
+          }},
+          timeScale: {{
+            borderColor: '#e2e8f0',
+            timeVisible: false,
+            rightOffset: 3,
+          }},
+          handleScroll: {{
+            mouseWheel: true,
+            pressedMouseMove: true,
+            horzTouchDrag: true,
+            vertTouchDrag: false,
+          }},
+          handleScale: {{
+            axisPressedMouseMove: true,
+            mouseWheel: true,
+            pinch: true,
+          }},
+        }});
 
-            wrap.addEventListener('touchmove', function(e) {{
-                if (e.touches && e.touches.length > 0) {{
-                    moveCrosshair(e.touches[0].clientX, e.touches[0].clientY);
-                }}
-            }}, {{ passive: true }});
-        }})();
-    </script>
+        const candleSeries = chart.addCandlestickSeries({{
+          upColor: '#e53935',
+          downColor: '#1e88e5',
+          borderUpColor: '#e53935',
+          borderDownColor: '#1e88e5',
+          wickUpColor: '#e53935',
+          wickDownColor: '#1e88e5',
+        }});
+        candleSeries.setData(candles);
+
+        const volSeries = chart.addHistogramSeries({{
+          priceFormat: {{ type: 'volume' }},
+          priceScaleId: 'vol',
+        }});
+        chart.priceScale('vol').applyOptions({{
+          scaleMargins: {{ top: 0.80, bottom: 0.0 }},
+        }});
+        volSeries.setData(volumes);
+
+        let ma5S = null, ma10S = null, ma20S = null, ma60S = null;
+        if ({'true' if show_ma else 'false'}) {{
+          ma5S = chart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false }});
+          ma5S.setData(ma5Data);
+          ma10S = chart.addLineSeries({{ color: '#00897b', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false }});
+          ma10S.setData(ma10Data);
+          ma20S = chart.addLineSeries({{ color: '#d81b60', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false }});
+          ma20S.setData(ma20Data);
+          ma60S = chart.addLineSeries({{ color: '#5e35b1', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false }});
+          ma60S.setData(ma60Data);
+        }}
+
+        if ({'true' if show_bb else 'false'}) {{
+          const bbUS = chart.addLineSeries({{ color: 'rgba(100,116,139,0.7)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false }});
+          bbUS.setData(bbUpperData);
+          const bbLS = chart.addLineSeries({{ color: 'rgba(100,116,139,0.7)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false }});
+          bbLS.setData(bbLowerData);
+        }}
+
+        if ({'true' if show_hma else 'false'}) {{
+          const hmaS = chart.addLineSeries({{ lineWidth: 2, priceLineVisible: false, lastValueVisible: false }});
+          hmaS.setData(hmaData);
+        }}
+
+        // 초기 보기 범위 설정
+        if (candles.length > 0) {{
+          chart.timeScale().setVisibleLogicalRange({{ from: {from_idx}, to: {total_bars - 1} + 2 }});
+        }}
+
+        const fmt = (n) => n !== undefined && n !== null ? Number(n).toLocaleString('ko-KR') : '-';
+        function updateInfo(param) {{
+          let cData = null, vData = null, tStr = '';
+          if (param && param.time && param.seriesData) {{
+            cData = param.seriesData.get(candleSeries);
+            vData = param.seriesData.get(volSeries);
+            tStr = param.time;
+          }}
+          if (!cData && candles.length > 0) {{
+            cData = candles[candles.length - 1];
+            vData = volumes[volumes.length - 1];
+            tStr = cData.time;
+          }}
+          if (!cData) return;
+          const isUp = cData.close >= cData.open;
+          const cls = isUp ? 'up' : 'dn';
+          document.getElementById('i-date').innerText = tStr;
+          document.getElementById('i-ohlc').innerHTML =
+            `<span class="lbl">시</span>${{fmt(cData.open)}} ` +
+            `<span class="lbl">고</span><span class="up">${{fmt(cData.high)}}</span> ` +
+            `<span class="lbl">저</span><span class="dn">${{fmt(cData.low)}}</span> ` +
+            `<span class="lbl">종</span><span class="${{cls}}">${{fmt(cData.close)}}</span>`;
+          if (vData) {{
+            document.getElementById('i-vol').innerHTML = `<span class="lbl">거래량</span>${{fmt(vData.value)}}`;
+          }}
+          let maHtml = '';
+          if (ma5S && param && param.seriesData && param.seriesData.get(ma5S)) {{
+            maHtml += `<span style="color:#ff8f00;">5:${{fmt(param.seriesData.get(ma5S).value)}}</span> `;
+          }}
+          if (ma20S && param && param.seriesData && param.seriesData.get(ma20S)) {{
+            maHtml += `<span style="color:#d81b60;">20:${{fmt(param.seriesData.get(ma20S).value)}}</span> `;
+          }}
+          if (ma60S && param && param.seriesData && param.seriesData.get(ma60S)) {{
+            maHtml += `<span style="color:#5e35b1;">60:${{fmt(param.seriesData.get(ma60S).value)}}</span>`;
+          }}
+          document.getElementById('i-ma').innerHTML = maHtml;
+        }}
+
+        chart.subscribeCrosshairMove(updateInfo);
+        updateInfo(null);
+
+        window.addEventListener('resize', () => {{
+          chart.applyOptions({{ width: container.clientWidth }});
+        }});
+      </script>
+    </body>
+    </html>
     """
-    components.html(custom_html, height=height + 20, scrolling=False)
+    components.html(html, height=height + 10, scrolling=False)
 
 
 @st.fragment(run_every=1)
@@ -1481,7 +1608,6 @@ if target:
     last_close, prev_close = int(df_daily_ind["Close"].iloc[-1]), int(df_daily_ind["Close"].iloc[-2])
     chg_val = last_close - prev_close
     chg_pct = (chg_val / prev_close) * 100
-    chg_color = "#e53935" if chg_val > 0 else ("#1e88e5" if chg_val < 0 else "#424242")
     low3_stop = round_to_krx_tick(float(m["Low_3"])) if pd.notna(m["Low_3"]) else round_to_krx_tick(last_close * 0.96)
 
     render_live_header(code, name, market, marcap, last_close, chg_val, chg_pct)
@@ -1491,11 +1617,6 @@ if target:
     col2.metric("손절가(3일저점)", f"{low3_stop:,}원")
     col3.metric("목표가(+8%)", f"{round_to_krx_tick(last_close * 1.08):,}원")
     col4.metric("수급배수(5일)", f"{m['Vol_Ratio5']:.2f}배")
-
-    b1, b2, b3 = st.columns(3)
-    b1.metric(f"과거 반등 승률({history_years}년·5일)", f"{bt_stats['win_rate']:.1f}%", f"성공 {bt_stats['success_cnt']} / {bt_stats['total_cnt']}회")
-    b2.metric("5일 평균 수익률", f"{bt_stats['avg_ret']:+.2f}%")
-    b3.metric("반등 패턴 조건", "RSI≤35 · 스토캐 · 5일선")
 
     et_curr = evaluate_entry_timing(df_daily_ind, vp_lookback=120, use_atr=True)
     if et_curr:
@@ -1525,20 +1646,19 @@ if target:
             period_label = st.radio(
                 "표시 기간",
                 ["1개월", "3개월", "6개월", "1년", "전체"],
-                index=2,
+                index=1,
                 horizontal=True,
                 label_visibility="collapsed",
             )
         show_opts = st.multiselect(
             "보조 표시",
-            ["이평선(5·10·20·60)", "볼린저밴드", "HMA", "매물대(VP) 배경", "돌파 화살표", "과거 반등 지점"],
-            default=["이평선(5·10·20·60)", "볼린저밴드", "HMA", "매물대(VP) 배경", "돌파 화살표", "과거 반등 지점"],
+            ["이평선(5·10·20·60)", "볼린저밴드", "HMA"],
+            default=["이평선(5·10·20·60)", "볼린저밴드", "HMA"],
             label_visibility="collapsed",
         )
 
         tf_ohlcv = resample_ohlcv(ohlcv, timeframe)
         tf_df = add_technical_indicators(tf_ohlcv, params) if len(tf_ohlcv) >= 30 else df_daily_ind.copy()
-        tf_df, _ = analyze_past_rebound_patterns(tf_df, forward_days=5, target_pct=2.0)
 
         total_len = len(tf_df)
         period_bars = (
@@ -1550,227 +1670,16 @@ if target:
                 else {"1개월": 3, "3개월": 6, "6개월": 12, "1년": 24, "전체": total_len}[period_label]
             )
         )
-        default_start = max(0, total_len - period_bars)
-        default_end = total_len - 1
-        x_labels = tf_df.index.strftime("%y-%m-%d")
-        visible_df = tf_df.iloc[default_start : default_end + 1]
 
-        hi_pos, lo_pos = visible_df["High"].idxmax(), visible_df["Low"].idxmin()
-        hi_val, lo_val = float(visible_df.loc[hi_pos, "High"]), float(visible_df.loc[lo_pos, "Low"])
-        curr_price = float(tf_df["Close"].iloc[-1])
+        render_mts_lightweight_chart(tf_df, visible_bars=period_bars, show_opts=show_opts, height=560)
 
-        y_pad = (hi_val - lo_val) * 0.08 if hi_val > lo_val else curr_price * 0.05
-        y_min_price = max(0, lo_val - y_pad)
-        y_max_price = hi_val + y_pad
-
-        fig = make_subplots(
-            rows=6,
-            cols=1,
-            shared_xaxes=True,
-            vertical_spacing=0.03,
-            row_heights=[0.42, 0.11, 0.12, 0.12, 0.11, 0.12],
-            subplot_titles=(
-                "",
-                "거래량",
-                f"MACD ({macd_fast},{macd_slow},{macd_sig})",
-                f"ADX ({adx_period})",
-                f"스토캐스틱 Slow ({stoch_k},{stoch_smooth_k},{stoch_d})",
-                f"RSI ({rsi_period}) / Signal ({rsi_sig})",
-            ),
+        st.caption(
+            f"📌 **현재 보조지표 요약:** "
+            f"RSI({rsi_period}) **{m['RSI']:.1f}** | "
+            f"스토캐 %K **{m['Stoch_K']:.1f}** / %D **{m['Stoch_D']:.1f}** | "
+            f"ADX **{m['ADX']:.1f}** | "
+            f"과거 반등 승률({history_years}년·5일) **{bt_stats['win_rate']:.1f}%**"
         )
-
-        if "매물대(VP) 배경" in show_opts:
-            vp_bg = calc_volume_profile(visible_df, bins=20)
-            if vp_bg is not None:
-                vdf = vp_bg["vp_df"]
-                max_v = vp_bg["max_vol"]
-                vis_len = len(visible_df)
-                if max_v > 0 and vis_len > 0:
-                    for _, vrow in vdf.iterrows():
-                        ratio = float(vrow["volume"]) / max_v
-                        bar_width = max(1, int(round(ratio * vis_len * 0.38)))
-                        x0_idx = max(default_start, default_end - bar_width)
-                        fill_c = "rgba(229,57,53,0.22)" if vrow["is_poc"] else "rgba(30,136,229,0.14)"
-                        line_c = "rgba(229,57,53,0.45)" if vrow["is_poc"] else "rgba(30,136,229,0.20)"
-                        fig.add_shape(
-                            type="rect",
-                            xref="x",
-                            yref="y",
-                            x0=x_labels[x0_idx],
-                            x1=x_labels[default_end],
-                            y0=float(vrow["low"]),
-                            y1=float(vrow["high"]),
-                            fillcolor=fill_c,
-                            line=dict(color=line_c, width=0.5),
-                            layer="below",
-                            row=1,
-                            col=1,
-                        )
-                    fig.add_hline(
-                        y=vp_bg["poc_price"],
-                        line_dash="dot",
-                        line_color="rgba(229,57,53,0.65)",
-                        line_width=1.1,
-                        annotation_text=f"POC {int(round(vp_bg['poc_price'])):,}원",
-                        annotation_position="top left",
-                        annotation_font=dict(color="#e53935", size=11),
-                        row=1,
-                        col=1,
-                    )
-
-        if "볼린저밴드" in show_opts:
-            fig.add_trace(go.Scatter(x=x_labels, y=tf_df["BB_Upper"], mode="lines", name="BB상단", line=dict(color="rgba(120,144,156,0.65)", width=1, dash="dot"), hovertemplate="BB상단: %{y:,.0f}원<extra></extra>"), row=1, col=1)
-            fig.add_trace(go.Scatter(x=x_labels, y=tf_df["BB_Lower"], mode="lines", name="BB하단", line=dict(color="rgba(120,144,156,0.65)", width=1, dash="dot"), fill="tonexty", fillcolor="rgba(226,232,240,0.35)", hovertemplate="BB하단: %{y:,.0f}원<extra></extra>"), row=1, col=1)
-
-        candle_hover = [
-            f"시가: {o:,.0f}원<br>고가: {h:,.0f}원<br>저가: {l:,.0f}원<br>종가: {c:,.0f}원"
-            for o, h, l, c in zip(tf_df["Open"], tf_df["High"], tf_df["Low"], tf_df["Close"])
-        ]
-        fig.add_trace(
-            go.Candlestick(
-                x=x_labels,
-                open=tf_df["Open"],
-                high=tf_df["High"],
-                low=tf_df["Low"],
-                close=tf_df["Close"],
-                increasing_line_color="#e53935",
-                increasing_fillcolor="#e53935",
-                decreasing_line_color="#1e88e5",
-                decreasing_fillcolor="#1e88e5",
-                name="일봉/캔들",
-                text=candle_hover,
-                hoverinfo="x+text+name",
-            ),
-            row=1,
-            col=1,
-        )
-
-        if "이평선(5·10·20·60)" in show_opts:
-            for col_name, color in [("MA5", "#ff8f00"), ("MA10", "#00897b"), ("MA20", "#d81b60"), ("MA60", "#5e35b1")]:
-                fig.add_trace(go.Scatter(x=x_labels, y=tf_df[col_name], mode="lines", name=col_name, line=dict(color=color, width=1.3), hovertemplate=f"{col_name}: %{{y:,.0f}}원<extra></extra>"), row=1, col=1)
-        if "HMA" in show_opts:
-            add_hma_colored_traces(fig, tf_df, x_labels, hma_period=hma_period, row=1, col=1)
-        if "과거 반등 지점" in show_opts:
-            if tf_df["Rebound_Success"].any():
-                fig.add_trace(go.Scatter(x=x_labels[tf_df["Rebound_Success"]], y=tf_df["Low"][tf_df["Rebound_Success"]] * 0.96, mode="markers", name="과거반등 성공", marker=dict(symbol="diamond", size=10, color="#00b050", line=dict(width=1, color="white")), hovertemplate="과거반등 성공: %{y:,.0f}원<extra></extra>"), row=1, col=1)
-            if tf_df["Rebound_Fail"].any():
-                fig.add_trace(go.Scatter(x=x_labels[tf_df["Rebound_Fail"]], y=tf_df["Low"][tf_df["Rebound_Fail"]] * 0.96, mode="markers", name="과거반등 실패", marker=dict(symbol="x", size=9, color="#64748b", line=dict(width=1.5)), hovertemplate="과거반등 실패: %{y:,.0f}원<extra></extra>"), row=1, col=1)
-
-        if "돌파 화살표" in show_opts:
-            ma_up, ma_dn = get_cross_points(tf_df["MA5"], tf_df["MA20"])
-            if ma_up.any():
-                fig.add_trace(go.Scatter(x=x_labels[ma_up], y=tf_df["Low"][ma_up] * 0.97, mode="markers", name="이평 상향(5>20)", marker=dict(symbol="triangle-up", size=10, color="#e53935"), hovertemplate="이평 상향(5>20): %{y:,.0f}원<extra></extra>"), row=1, col=1)
-            if ma_dn.any():
-                fig.add_trace(go.Scatter(x=x_labels[ma_dn], y=tf_df["High"][ma_dn] * 1.03, mode="markers", name="이평 하향(5<20)", marker=dict(symbol="triangle-down", size=10, color="#1e88e5"), hovertemplate="이평 하향(5<20): %{y:,.0f}원<extra></extra>"), row=1, col=1)
-
-        fig.add_hline(y=curr_price, line_dash="dash", line_color=chg_color, line_width=1, annotation_text=f" {int(round(curr_price)):,}원", annotation_position="right", annotation_font=dict(color="white", size=11), annotation_bgcolor=chg_color, row=1, col=1)
-        fig.add_annotation(x=hi_pos.strftime("%y-%m-%d"), y=hi_val, text=f"최고 {int(round(hi_val)):,}원", showarrow=True, arrowhead=2, arrowcolor="#e53935", ax=0, ay=-22, font=dict(color="#e53935", size=11), row=1, col=1)
-        fig.add_annotation(x=lo_pos.strftime("%y-%m-%d"), y=lo_val, text=f"최저 {int(round(lo_val)):,}원", showarrow=True, arrowhead=2, arrowcolor="#1e88e5", ax=0, ay=22, font=dict(color="#1e88e5", size=11), row=1, col=1)
-
-        fig.add_trace(go.Bar(x=x_labels, y=tf_df["Volume"], name="거래량", marker_color=["#e53935" if c >= o else "#1e88e5" for o, c in zip(tf_df["Open"], tf_df["Close"])], showlegend=False, hovertemplate="거래량: %{y:,.0f}주<extra></extra>"), row=2, col=1)
-        fig.add_trace(go.Scatter(x=x_labels, y=tf_df["Volume"].rolling(20).mean(), mode="lines", name="거래량 20일평균", line=dict(color="#ff8f00", width=1.2), showlegend=False, hovertemplate="거래량 20일평균: %{y:,.0f}주<extra></extra>"), row=2, col=1)
-
-        fig.add_trace(go.Bar(x=x_labels, y=tf_df["MACD_Hist"], name="MACD 오실레이터", marker_color=["#e53935" if v >= 0 else "#1e88e5" for v in tf_df["MACD_Hist"].fillna(0)], opacity=0.35, showlegend=False, hovertemplate="오실레이터: %{y:,.2f}<extra></extra>"), row=3, col=1)
-        fig.add_trace(go.Scatter(x=x_labels, y=tf_df["MACD"], mode="lines", name="MACD", line=dict(color="#e53935", width=1.4), showlegend=False, hovertemplate="MACD: %{y:,.2f}<extra></extra>"), row=3, col=1)
-        fig.add_trace(go.Scatter(x=x_labels, y=tf_df["MACD_Signal"], mode="lines", name="MACD Signal", line=dict(color="#1e88e5", width=1.4), showlegend=False, hovertemplate="Signal: %{y:,.2f}<extra></extra>"), row=3, col=1)
-        fig.add_hline(y=0, line_dash="dot", line_color="#94a3b8", line_width=0.9, row=3, col=1)
-        if "돌파 화살표" in show_opts:
-            m_span = visible_df["MACD"].max() - visible_df["MACD"].min()
-            m_off = m_span * 0.14 if pd.notna(m_span) and m_span > 0 else 10
-            m_up, m_dn = get_cross_points(tf_df["MACD"], tf_df["MACD_Signal"])
-            if m_up.any():
-                fig.add_trace(go.Scatter(x=x_labels[m_up], y=tf_df["MACD"][m_up] - m_off, mode="markers", name="MACD 골든크로스", marker=dict(symbol="triangle-up", size=10, color="#e53935"), showlegend=False, hovertemplate="MACD 골든크로스<extra></extra>"), row=3, col=1)
-            if m_dn.any():
-                fig.add_trace(go.Scatter(x=x_labels[m_dn], y=tf_df["MACD"][m_dn] + m_off, mode="markers", name="MACD 데드크로스", marker=dict(symbol="triangle-down", size=10, color="#1e88e5"), showlegend=False, hovertemplate="MACD 데드크로스<extra></extra>"), row=3, col=1)
-
-        fig.add_trace(go.Scatter(x=x_labels, y=tf_df["ADX"], mode="lines", name="ADX", line=dict(color="#ff8f00", width=1.5), showlegend=False, hovertemplate="ADX: %{y:.2f}<extra></extra>"), row=4, col=1)
-        fig.add_trace(go.Scatter(x=x_labels, y=tf_df["Plus_DI"], mode="lines", name="+DI", line=dict(color="#e53935", width=1.3), showlegend=False, hovertemplate="+DI: %{y:.2f}<extra></extra>"), row=4, col=1)
-        fig.add_trace(go.Scatter(x=x_labels, y=tf_df["Minus_DI"], mode="lines", name="-DI", line=dict(color="#1e88e5", width=1.3), showlegend=False, hovertemplate="-DI: %{y:.2f}<extra></extra>"), row=4, col=1)
-        if "돌파 화살표" in show_opts:
-            a_up, a_dn = get_cross_points(tf_df["Plus_DI"], tf_df["Minus_DI"])
-            if a_up.any():
-                fig.add_trace(go.Scatter(x=x_labels[a_up], y=(tf_df["Plus_DI"][a_up] - 7.0).clip(lower=1), mode="markers", name="DI 상향(+DI>-DI)", marker=dict(symbol="triangle-up", size=10, color="#e53935"), showlegend=False, hovertemplate="DI 상향돌파<extra></extra>"), row=4, col=1)
-            if a_dn.any():
-                fig.add_trace(go.Scatter(x=x_labels[a_dn], y=tf_df["Plus_DI"][a_dn] + 7.0, mode="markers", name="DI 하향(+DI<-DI)", marker=dict(symbol="triangle-down", size=10, color="#1e88e5"), showlegend=False, hovertemplate="DI 하향돌파<extra></extra>"), row=4, col=1)
-
-        fig.add_trace(go.Scatter(x=x_labels, y=tf_df["Stoch_K"], mode="lines", name="스토캐스틱 %K", line=dict(color="#e53935", width=1.4), showlegend=False, hovertemplate="Slow %%K: %{y:.2f}<extra></extra>"), row=5, col=1)
-        fig.add_trace(go.Scatter(x=x_labels, y=tf_df["Stoch_D"], mode="lines", name="스토캐스틱 %D", line=dict(color="#1e88e5", width=1.4), showlegend=False, hovertemplate="Slow %%D: %{y:.2f}<extra></extra>"), row=5, col=1)
-        fig.add_hline(y=80, line_dash="dash", line_color="rgba(229,57,53,0.6)", line_width=1, row=5, col=1)
-        fig.add_hline(y=20, line_dash="dash", line_color="rgba(0,176,80,0.7)", line_width=1, row=5, col=1)
-        if "돌파 화살표" in show_opts:
-            s_up, s_dn = get_cross_points(tf_df["Stoch_K"], tf_df["Stoch_D"])
-            if s_up.any():
-                fig.add_trace(go.Scatter(x=x_labels[s_up], y=(tf_df["Stoch_K"][s_up] - 10.0).clip(lower=-4), mode="markers", name="스토캐 상향돌파", marker=dict(symbol="triangle-up", size=10, color="#e53935"), showlegend=False, hovertemplate="스토캐 상향돌파<extra></extra>"), row=5, col=1)
-            if s_dn.any():
-                fig.add_trace(go.Scatter(x=x_labels[s_dn], y=(tf_df["Stoch_K"][s_dn] + 10.0).clip(upper=104), mode="markers", name="스토캐 하향돌파", marker=dict(symbol="triangle-down", size=10, color="#1e88e5"), showlegend=False, hovertemplate="스토캐 하향돌파<extra></extra>"), row=5, col=1)
-
-        fig.add_trace(go.Scatter(x=x_labels, y=tf_df["RSI"], mode="lines", name="RSI", line=dict(color="#7e57c2", width=1.6), showlegend=False, hovertemplate="RSI: %{y:.2f}<extra></extra>"), row=6, col=1)
-        fig.add_trace(go.Scatter(x=x_labels, y=tf_df["RSI_Signal"], mode="lines", name="RSI Signal", line=dict(color="#ff8f00", width=1.4), showlegend=False, hovertemplate="RSI Signal: %{y:.2f}<extra></extra>"), row=6, col=1)
-        fig.add_hline(y=70, line_dash="dash", line_color="rgba(229,57,53,0.6)", line_width=1, row=6, col=1)
-        fig.add_hline(y=30, line_dash="dash", line_color="rgba(0,176,80,0.7)", line_width=1, row=6, col=1)
-        if "돌파 화살표" in show_opts:
-            r_up, r_dn = get_cross_points(tf_df["RSI"], tf_df["RSI_Signal"])
-            if r_up.any():
-                fig.add_trace(go.Scatter(x=x_labels[r_up], y=(tf_df["RSI"][r_up] - 9.0).clip(lower=-4), mode="markers", name="RSI 시그널 상향", marker=dict(symbol="triangle-up", size=10, color="#e53935"), showlegend=False, hovertemplate="RSI 시그널 상향<extra></extra>"), row=6, col=1)
-            if r_dn.any():
-                fig.add_trace(go.Scatter(x=x_labels[r_dn], y=(tf_df["RSI"][r_dn] + 9.0).clip(upper=104), mode="markers", name="RSI 시그널 하향", marker=dict(symbol="triangle-down", size=10, color="#1e88e5"), showlegend=False, hovertemplate="RSI 시그널 하향<extra></extra>"), row=6, col=1)
-
-        # 모바일 MTS 레이아웃: 상단 가로 범례(겹침 방지) + dragmode="pan"
-        fig.update_layout(
-            height=1350,
-            paper_bgcolor="#ffffff",
-            plot_bgcolor="#ffffff",
-            hovermode="x unified",
-            dragmode="pan",
-            xaxis_rangeslider_visible=False,
-            margin=dict(l=8, r=55, t=95, b=20),
-            legend=dict(
-                orientation="h",
-                yanchor="bottom",
-                y=1.01,
-                xanchor="left",
-                x=0,
-                font=dict(size=10),
-                entrywidth=110,
-                entrywidthmode="pixels",
-            ),
-            showlegend=True,
-        )
-        for r in range(1, 7):
-            fig.update_xaxes(
-                type="category",
-                range=[default_start, default_end],
-                matches="x",
-                showgrid=True,
-                gridcolor="#edf2f7",
-                showspikes=True,
-                spikemode="across",
-                spikesnap="cursor",
-                spikedash="dash",
-                spikecolor="#64748b",
-                spikethickness=1,
-                row=r,
-                col=1,
-            )
-            fig.update_yaxes(
-                side="right",
-                showgrid=True,
-                gridcolor="#edf2f7",
-                showspikes=False,
-                fixedrange=True,
-                row=r,
-                col=1,
-            )
-
-        fig.update_yaxes(range=[y_min_price, y_max_price], row=1, col=1)
-        vol_max = float(visible_df["Volume"].max())
-        if vol_max > 0:
-            fig.update_yaxes(range=[0, vol_max * 1.15], row=2, col=1)
-
-        fig.update_xaxes(tickangle=-45, row=6, col=1)
-        fig.update_yaxes(range=[-5, 105], row=5, col=1)
-        fig.update_yaxes(range=[-5, 105], row=6, col=1)
-        render_plotly_with_full_crosshair(fig, height=1350)
 
     with tab3:
         st.subheader("최근 DART 공시 (60일)")
