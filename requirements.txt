@@ -1,0 +1,10 @@
+streamlit
+pandas
+numpy
+plotly
+requests
+beautifulsoup4
+python-dotenv
+finance-datareader
+opendartreader
+websocket-client
