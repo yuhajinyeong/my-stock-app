@@ -35,7 +35,7 @@ load_dotenv(os.path.join(BASE_DIR, ".env"))
 DART_KEY = os.getenv("DART_API_KEY")
 
 
-# --- [수정] DART FileExistsError 방지 캐시 초기화 ---
+# --- DART FileExistsError 방지 캐시 초기화 ---
 @st.cache_resource
 def init_dart(api_key):
     if not api_key:
@@ -333,7 +333,7 @@ def round_to_krx_tick(price):
     return int(round(price / tick) * tick)
 
 
-# --- [수정] 타임아웃(8초/6초) + 백업 종목 리스트 ---
+# --- 타임아웃(8초/6초) + 백업 종목 리스트 ---
 @st.cache_data(ttl=3600)
 def get_krx_list():
     def _fetch():
@@ -1084,11 +1084,52 @@ def evaluate_rebound_signals(df):
     return signals, {"MACD": curr["MACD"], "MACD_Signal": curr["MACD_Signal"], "ADX": curr["ADX"], "Plus_DI": curr["Plus_DI"], "Minus_DI": curr["Minus_DI"], "Stoch_K": curr["Stoch_K"], "Stoch_D": curr["Stoch_D"], "RSI": curr["RSI"], "RSI_Signal": curr["RSI_Signal"], "Drawdown_20": curr["Drawdown_20"], "Low_3": curr["Low_3"], "Vol_Ratio5": curr["Vol_Ratio5"]}
 
 
-# --- 신한 SOL증권 MTS 스타일 TradingView Lightweight Charts 렌더러 ---
-def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show_opts: list = None, height: int = 560):
+# --- 진입타점 마커 생성 (캔들 아래 글씨 표시) ---
+def collect_entry_markers(df: pd.DataFrame, vp_lookback: int = 120, cooldown_days: int = 5):
+    markers = []
+    if df is None or len(df) < 65:
+        return markers
+
+    color_map = {
+        "눌림목": "#16a34a",     # 초록
+        "POC돌파": "#e53935",    # 빨강
+        "낙폭반등": "#7c3aed",   # 보라
+    }
+
+    last_idx = -999
+    start_idx = max(65, len(df) - 250)  # 최근 1년치 타점 계산 (로딩 속도 최적화)
+    for i in range(start_idx, len(df)):
+        if i - last_idx < cooldown_days:
+            continue
+        sub_df = df.iloc[: i + 1]
+        res = evaluate_entry_timing(sub_df, vp_lookback=vp_lookback, use_atr=True)
+        if not res:
+            continue
+        first_tag = res["tag_list"][0]
+        label = "+".join(res["tag_list"])
+        t_str = df.index[i].strftime("%Y-%m-%d")
+        markers.append({
+            "time": t_str,
+            "position": "belowBar",
+            "color": color_map.get(first_tag, "#16a34a"),
+            "shape": "arrowUp",
+            "text": label,
+        })
+        last_idx = i
+    return markers
+
+
+# --- 신한 SOL증권 MTS 스타일: 메인(타점 마커) + RSI + MACD + 스토캐스틱 + ADX 동기화 차트 ---
+def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show_opts: list = None, height: int = 1120):
     show_opts = show_opts or []
 
-    candles, volumes, ma5_d, ma10_d, ma20_d, ma60_d, bb_u_d, bb_l_d, hma_d = [], [], [], [], [], [], [], [], []
+    candles, volumes = [], []
+    ma5_d, ma10_d, ma20_d, ma60_d, bb_u_d, bb_l_d, hma_d = [], [], [], [], [], [], []
+    rsi_d, rsi_sig_d = [], []
+    macd_d, macd_sig_d, macd_hist_d = [], [], []
+    stoch_k_d, stoch_d_d = [], []
+    adx_d, pdi_d, mdi_d = [], [], []
+
     for ts, row in df.iterrows():
         t_str = ts.strftime("%Y-%m-%d")
         o, h, l, c, v = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"]), float(row["Volume"])
@@ -1098,24 +1139,40 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
             "value": round(v),
             "color": "rgba(229, 57, 53, 0.55)" if c >= o else "rgba(30, 136, 229, 0.55)",
         })
-        if pd.notna(row["MA5"]):
-            ma5_d.append({"time": t_str, "value": round(float(row["MA5"]))})
-        if pd.notna(row["MA10"]):
-            ma10_d.append({"time": t_str, "value": round(float(row["MA10"]))})
-        if pd.notna(row["MA20"]):
-            ma20_d.append({"time": t_str, "value": round(float(row["MA20"]))})
-        if pd.notna(row["MA60"]):
-            ma60_d.append({"time": t_str, "value": round(float(row["MA60"]))})
-        if pd.notna(row["BB_Upper"]):
-            bb_u_d.append({"time": t_str, "value": round(float(row["BB_Upper"]))})
-        if pd.notna(row["BB_Lower"]):
-            bb_l_d.append({"time": t_str, "value": round(float(row["BB_Lower"]))})
+
+        if pd.notna(row["MA5"]): ma5_d.append({"time": t_str, "value": round(float(row["MA5"]))})
+        if pd.notna(row["MA10"]): ma10_d.append({"time": t_str, "value": round(float(row["MA10"]))})
+        if pd.notna(row["MA20"]): ma20_d.append({"time": t_str, "value": round(float(row["MA20"]))})
+        if pd.notna(row["MA60"]): ma60_d.append({"time": t_str, "value": round(float(row["MA60"]))})
+        if pd.notna(row["BB_Upper"]): bb_u_d.append({"time": t_str, "value": round(float(row["BB_Upper"]))})
+        if pd.notna(row["BB_Lower"]): bb_l_d.append({"time": t_str, "value": round(float(row["BB_Lower"]))})
         if pd.notna(row["HMA"]):
             hma_d.append({
                 "time": t_str,
                 "value": round(float(row["HMA"])),
                 "color": "#00b050" if bool(row["HMA_Up"]) else "#0066ff",
             })
+
+        # 보조지표 데이터
+        if pd.notna(row["RSI"]): rsi_d.append({"time": t_str, "value": round(float(row["RSI"]), 2)})
+        if pd.notna(row["RSI_Signal"]): rsi_sig_d.append({"time": t_str, "value": round(float(row["RSI_Signal"]), 2)})
+        if pd.notna(row["MACD"]): macd_d.append({"time": t_str, "value": round(float(row["MACD"]), 2)})
+        if pd.notna(row["MACD_Signal"]): macd_sig_d.append({"time": t_str, "value": round(float(row["MACD_Signal"]), 2)})
+        if pd.notna(row["MACD_Hist"]):
+            hv = float(row["MACD_Hist"])
+            macd_hist_d.append({
+                "time": t_str,
+                "value": round(hv, 2),
+                "color": "rgba(229, 57, 53, 0.45)" if hv >= 0 else "rgba(30, 136, 229, 0.45)",
+            })
+        if pd.notna(row["Stoch_K"]): stoch_k_d.append({"time": t_str, "value": round(float(row["Stoch_K"]), 2)})
+        if pd.notna(row["Stoch_D"]): stoch_d_d.append({"time": t_str, "value": round(float(row["Stoch_D"]), 2)})
+        if pd.notna(row["ADX"]): adx_d.append({"time": t_str, "value": round(float(row["ADX"]), 2)})
+        if pd.notna(row["Plus_DI"]): pdi_d.append({"time": t_str, "value": round(float(row["Plus_DI"]), 2)})
+        if pd.notna(row["Minus_DI"]): mdi_d.append({"time": t_str, "value": round(float(row["Minus_DI"]), 2)})
+
+    # 진입타점 글씨 마커 수집
+    markers = collect_entry_markers(df, vp_lookback=120, cooldown_days=5)
 
     total_bars = len(candles)
     from_idx = max(0, total_bars - visible_bars)
@@ -1132,14 +1189,20 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
       <style>
         body {{ margin: 0; padding: 0; background: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
         #info-bar {{
-          display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center;
+          display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center;
           padding: 6px 8px; background: #f8fafc; border: 1px solid #e5e9f0; border-bottom: none;
           border-radius: 8px 8px 0 0; font-size: 11px; color: #334155; min-height: 36px;
         }}
         .lbl {{ color: #64748b; margin-right: 2px; }}
         .up {{ color: #e53935; font-weight: 700; }}
         .dn {{ color: #1e88e5; font-weight: 700; }}
-        #chart-container {{ width: 100%; height: {height - 46}px; border: 1px solid #e5e9f0; border-radius: 0 0 8px 8px; }}
+        .pane-title {{
+          font-size: 11px; font-weight: 700; color: #475569; background: #f8fafc;
+          padding: 3px 8px; border-left: 1px solid #e5e9f0; border-right: 1px solid #e5e9f0;
+          border-top: 1px solid #e5e9f0;
+        }}
+        .chart-box {{ width: 100%; border-left: 1px solid #e5e9f0; border-right: 1px solid #e5e9f0; }}
+        #adx-chart {{ border-bottom: 1px solid #e5e9f0; border-radius: 0 0 8px 8px; }}
       </style>
     </head>
     <body>
@@ -1149,10 +1212,24 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
         <span id="i-vol"></span>
         <span id="i-ma"></span>
       </div>
-      <div id="chart-container"></div>
+      <div id="main-chart" class="chart-box" style="height: 440px;"></div>
+
+      <div class="pane-title">RSI / Signal <span id="v-rsi" style="font-weight:500; margin-left:6px;"></span></div>
+      <div id="rsi-chart" class="chart-box" style="height: 135px;"></div>
+
+      <div class="pane-title">MACD <span id="v-macd" style="font-weight:500; margin-left:6px;"></span></div>
+      <div id="macd-chart" class="chart-box" style="height: 135px;"></div>
+
+      <div class="pane-title">스토캐스틱 Slow <span id="v-stoch" style="font-weight:500; margin-left:6px;"></span></div>
+      <div id="stoch-chart" class="chart-box" style="height: 135px;"></div>
+
+      <div class="pane-title">ADX / +DI / -DI <span id="v-adx" style="font-weight:500; margin-left:6px;"></span></div>
+      <div id="adx-chart" class="chart-box" style="height: 135px;"></div>
+
       <script>
         const candles = {json.dumps(candles)};
         const volumes = {json.dumps(volumes)};
+        const markers = {json.dumps(markers)};
         const ma5Data = {json.dumps(ma5_d)};
         const ma10Data = {json.dumps(ma10_d)};
         const ma20Data = {json.dumps(ma20_d)};
@@ -1160,106 +1237,132 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
         const bbUpperData = {json.dumps(bb_u_d)};
         const bbLowerData = {json.dumps(bb_l_d)};
         const hmaData = {json.dumps(hma_d)};
+        const rsiData = {json.dumps(rsi_d)};
+        const rsiSigData = {json.dumps(rsi_sig_d)};
+        const macdData = {json.dumps(macd_d)};
+        const macdSigData = {json.dumps(macd_sig_d)};
+        const macdHistData = {json.dumps(macd_hist_d)};
+        const stochKData = {json.dumps(stoch_k_d)};
+        const stochDData = {json.dumps(stoch_d_d)};
+        const adxData = {json.dumps(adx_d)};
+        const pdiData = {json.dumps(pdi_d)};
+        const mdiData = {json.dumps(mdi_d)};
 
-        const container = document.getElementById('chart-container');
-        const chart = LightweightCharts.createChart(container, {{
-          width: container.clientWidth,
-          height: container.clientHeight,
-          layout: {{
-            background: {{ type: 'solid', color: '#ffffff' }},
-            textColor: '#334155',
-            fontSize: 11,
-          }},
-          grid: {{
-            vertLines: {{ color: '#f1f5f9' }},
-            horzLines: {{ color: '#f1f5f9' }},
-          }},
-          crosshair: {{
-            mode: LightweightCharts.CrosshairMode.Normal,
-          }},
-          rightPriceScale: {{
-            borderColor: '#e2e8f0',
-            scaleMargins: {{ top: 0.08, bottom: 0.25 }},
-          }},
-          timeScale: {{
-            borderColor: '#e2e8f0',
-            timeVisible: false,
-            rightOffset: 3,
-          }},
-          handleScroll: {{
-            mouseWheel: true,
-            pressedMouseMove: true,
-            horzTouchDrag: true,
-            vertTouchDrag: false,
-          }},
-          handleScale: {{
-            axisPressedMouseMove: true,
-            mouseWheel: true,
-            pinch: true,
-          }},
+        const baseOpts = (el, showTime) => ({{
+          width: el.clientWidth,
+          height: el.clientHeight,
+          layout: {{ background: {{ type: 'solid', color: '#ffffff' }}, textColor: '#334155', fontSize: 10 }},
+          grid: {{ vertLines: {{ color: '#f1f5f9' }}, horzLines: {{ color: '#f1f5f9' }} }},
+          crosshair: {{ mode: LightweightCharts.CrosshairMode.Normal }},
+          rightPriceScale: {{ borderColor: '#e2e8f0', minimumWidth: 62 }},
+          timeScale: {{ borderColor: '#e2e8f0', visible: showTime, timeVisible: false, rightOffset: 3 }},
+          handleScroll: {{ mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false }},
+          handleScale: {{ axisPressedMouseMove: true, mouseWheel: true, pinch: true }},
         }});
 
-        const candleSeries = chart.addCandlestickSeries({{
-          upColor: '#e53935',
-          downColor: '#1e88e5',
-          borderUpColor: '#e53935',
-          borderDownColor: '#1e88e5',
-          wickUpColor: '#e53935',
-          wickDownColor: '#1e88e5',
+        // 1. 메인 캔들 + 거래량 차트
+        const mainEl = document.getElementById('main-chart');
+        const mainChart = LightweightCharts.createChart(mainEl, baseOpts(mainEl, false));
+        mainChart.priceScale('right').applyOptions({{ scaleMargins: {{ top: 0.08, bottom: 0.25 }} }});
+
+        const candleSeries = mainChart.addCandlestickSeries({{
+          upColor: '#e53935', downColor: '#1e88e5',
+          borderUpColor: '#e53935', borderDownColor: '#1e88e5',
+          wickUpColor: '#e53935', wickDownColor: '#1e88e5',
         }});
         candleSeries.setData(candles);
+        candleSeries.setMarkers(markers);
 
-        const volSeries = chart.addHistogramSeries({{
-          priceFormat: {{ type: 'volume' }},
-          priceScaleId: 'vol',
-        }});
-        chart.priceScale('vol').applyOptions({{
-          scaleMargins: {{ top: 0.80, bottom: 0.0 }},
-        }});
+        const volSeries = mainChart.addHistogramSeries({{ priceFormat: {{ type: 'volume' }}, priceScaleId: 'vol' }});
+        mainChart.priceScale('vol').applyOptions({{ scaleMargins: {{ top: 0.80, bottom: 0.0 }} }});
         volSeries.setData(volumes);
 
-        let ma5S = null, ma10S = null, ma20S = null, ma60S = null;
+        let ma5S = null, ma20S = null, ma60S = null;
         if ({'true' if show_ma else 'false'}) {{
-          ma5S = chart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false }});
+          ma5S = mainChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false }});
           ma5S.setData(ma5Data);
-          ma10S = chart.addLineSeries({{ color: '#00897b', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false }});
+          const ma10S = mainChart.addLineSeries({{ color: '#00897b', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false }});
           ma10S.setData(ma10Data);
-          ma20S = chart.addLineSeries({{ color: '#d81b60', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false }});
+          ma20S = mainChart.addLineSeries({{ color: '#d81b60', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false }});
           ma20S.setData(ma20Data);
-          ma60S = chart.addLineSeries({{ color: '#5e35b1', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false }});
+          ma60S = mainChart.addLineSeries({{ color: '#5e35b1', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false }});
           ma60S.setData(ma60Data);
         }}
-
         if ({'true' if show_bb else 'false'}) {{
-          const bbUS = chart.addLineSeries({{ color: 'rgba(100,116,139,0.7)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false }});
-          bbUS.setData(bbUpperData);
-          const bbLS = chart.addLineSeries({{ color: 'rgba(100,116,139,0.7)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false }});
-          bbLS.setData(bbLowerData);
+          mainChart.addLineSeries({{ color: 'rgba(100,116,139,0.6)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false }}).setData(bbUpperData);
+          mainChart.addLineSeries({{ color: 'rgba(100,116,139,0.6)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false }}).setData(bbLowerData);
+        }}
+        if ({'true' if show_hma else 'false'}) {{
+          mainChart.addLineSeries({{ lineWidth: 2, priceLineVisible: false, lastValueVisible: false }}).setData(hmaData);
         }}
 
-        if ({'true' if show_hma else 'false'}) {{
-          const hmaS = chart.addLineSeries({{ lineWidth: 2, priceLineVisible: false, lastValueVisible: false }});
-          hmaS.setData(hmaData);
-        }}
+        // 2. RSI 차트
+        const rsiEl = document.getElementById('rsi-chart');
+        const rsiChart = LightweightCharts.createChart(rsiEl, baseOpts(rsiEl, false));
+        const rsiS = rsiChart.addLineSeries({{ color: '#7e57c2', lineWidth: 1.5, priceLineVisible: false }});
+        rsiS.setData(rsiData);
+        const rsiSigS = rsiChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false }});
+        rsiSigS.setData(rsiSigData);
+        rsiS.createPriceLine({{ price: 70, color: 'rgba(229,57,53,0.5)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
+        rsiS.createPriceLine({{ price: 30, color: 'rgba(22,163,74,0.6)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
+
+        // 3. MACD 차트
+        const macdEl = document.getElementById('macd-chart');
+        const macdChart = LightweightCharts.createChart(macdEl, baseOpts(macdEl, false));
+        const macdHistS = macdChart.addHistogramSeries({{ priceLineVisible: false, lastValueVisible: false }});
+        macdHistS.setData(macdHistData);
+        const macdS = macdChart.addLineSeries({{ color: '#e53935', lineWidth: 1.3, priceLineVisible: false }});
+        macdS.setData(macdData);
+        const macdSigS = macdChart.addLineSeries({{ color: '#1e88e5', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false }});
+        macdSigS.setData(macdSigData);
+
+        // 4. 스토캐스틱 차트
+        const stochEl = document.getElementById('stoch-chart');
+        const stochChart = LightweightCharts.createChart(stochEl, baseOpts(stochEl, false));
+        const stochKS = stochChart.addLineSeries({{ color: '#e53935', lineWidth: 1.4, priceLineVisible: false }});
+        stochKS.setData(stochKData);
+        const stochDS = stochChart.addLineSeries({{ color: '#1e88e5', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false }});
+        stochDS.setData(stochDData);
+        stochKS.createPriceLine({{ price: 80, color: 'rgba(229,57,53,0.5)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
+        stochKS.createPriceLine({{ price: 20, color: 'rgba(22,163,74,0.6)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
+
+        // 5. ADX 차트
+        const adxEl = document.getElementById('adx-chart');
+        const adxChart = LightweightCharts.createChart(adxEl, baseOpts(adxEl, true));
+        const adxS = adxChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.4, priceLineVisible: false }});
+        adxS.setData(adxData);
+        const pdiS = adxChart.addLineSeries({{ color: '#e53935', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false }});
+        pdiS.setData(pdiData);
+        const mdiS = adxChart.addLineSeries({{ color: '#1e88e5', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false }});
+        mdiS.setData(mdiData);
+
+        // --- 모든 차트 X축(이동·확대·축소) 완전 동기화 ---
+        const allCharts = [mainChart, rsiChart, macdChart, stochChart, adxChart];
+        let isSyncing = false;
+        allCharts.forEach((c) => {{
+          c.timeScale().subscribeVisibleLogicalRangeChange((range) => {{
+            if (isSyncing || !range) return;
+            isSyncing = true;
+            allCharts.forEach((other) => {{
+              if (other !== c) other.timeScale().setVisibleLogicalRange(range);
+            }});
+            isSyncing = false;
+          }});
+        }});
 
         if (candles.length > 0) {{
-          chart.timeScale().setVisibleLogicalRange({{ from: {from_idx}, to: {total_bars - 1} + 2 }});
+          mainChart.timeScale().setVisibleLogicalRange({{ from: {from_idx}, to: {total_bars - 1} + 2 }});
         }}
 
         const fmt = (n) => n !== undefined && n !== null ? Number(n).toLocaleString('ko-KR') : '-';
-        function updateInfo(param) {{
-          let cData = null, vData = null, tStr = '';
-          if (param && param.time && param.seriesData) {{
-            cData = param.seriesData.get(candleSeries);
-            vData = param.seriesData.get(volSeries);
-            tStr = param.time;
-          }}
-          if (!cData && candles.length > 0) {{
-            cData = candles[candles.length - 1];
-            vData = volumes[volumes.length - 1];
-            tStr = cData.time;
-          }}
+        const byTime = (arr, t) => arr.find((x) => x.time === t);
+
+        function updateAllInfo(param) {{
+          let tStr = (param && param.time) ? param.time : (candles.length > 0 ? candles[candles.length - 1].time : '');
+          const cData = byTime(candles, tStr);
+          const vData = byTime(volumes, tStr);
           if (!cData) return;
+
           const isUp = cData.close >= cData.open;
           const cls = isUp ? 'up' : 'dn';
           document.getElementById('i-date').innerText = tStr;
@@ -1268,33 +1371,41 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
             `<span class="lbl">고</span><span class="up">${{fmt(cData.high)}}</span> ` +
             `<span class="lbl">저</span><span class="dn">${{fmt(cData.low)}}</span> ` +
             `<span class="lbl">종</span><span class="${{cls}}">${{fmt(cData.close)}}</span>`;
-          if (vData) {{
-            document.getElementById('i-vol').innerHTML = `<span class="lbl">거래량</span>${{fmt(vData.value)}}`;
-          }}
-          let maHtml = '';
-          if (ma5S && param && param.seriesData && param.seriesData.get(ma5S)) {{
-            maHtml += `<span style="color:#ff8f00;">5:${{fmt(param.seriesData.get(ma5S).value)}}</span> `;
-          }}
-          if (ma20S && param && param.seriesData && param.seriesData.get(ma20S)) {{
-            maHtml += `<span style="color:#d81b60;">20:${{fmt(param.seriesData.get(ma20S).value)}}</span> `;
-          }}
-          if (ma60S && param && param.seriesData && param.seriesData.get(ma60S)) {{
-            maHtml += `<span style="color:#5e35b1;">60:${{fmt(param.seriesData.get(ma60S).value)}}</span>`;
-          }}
-          document.getElementById('i-ma').innerHTML = maHtml;
+          if (vData) document.getElementById('i-vol').innerHTML = `<span class="lbl">거래량</span>${{fmt(vData.value)}}`;
+
+          const m5 = byTime(ma5Data, tStr), m20 = byTime(ma20Data, tStr), m60 = byTime(ma60Data, tStr);
+          document.getElementById('i-ma').innerHTML =
+            (m5 ? `<span style="color:#ff8f00;">5:${{fmt(m5.value)}}</span> ` : '') +
+            (m20 ? `<span style="color:#d81b60;">20:${{fmt(m20.value)}}</span> ` : '') +
+            (m60 ? `<span style="color:#5e35b1;">60:${{fmt(m60.value)}}</span>` : '');
+
+          const r = byTime(rsiData, tStr), rs = byTime(rsiSigData, tStr);
+          if (r) document.getElementById('v-rsi').innerHTML = `<span style="color:#7e57c2;">${{r.value}}</span>` + (rs ? ` / <span style="color:#ff8f00;">Sig ${{rs.value}}</span>` : '');
+
+          const mc = byTime(macdData, tStr), ms = byTime(macdSigData, tStr);
+          if (mc) document.getElementById('v-macd').innerHTML = `<span style="color:#e53935;">${{mc.value}}</span>` + (ms ? ` / <span style="color:#1e88e5;">Sig ${{ms.value}}</span>` : '');
+
+          const sk = byTime(stochKData, tStr), sd = byTime(stochDData, tStr);
+          if (sk) document.getElementById('v-stoch').innerHTML = `<span style="color:#e53935;">%K ${{sk.value}}</span>` + (sd ? ` / <span style="color:#1e88e5;">%D ${{sd.value}}</span>` : '');
+
+          const ax = byTime(adxData, tStr), pd = byTime(pdiData, tStr), md = byTime(mdiData, tStr);
+          if (ax) document.getElementById('v-adx').innerHTML = `<span style="color:#ff8f00;">ADX ${{ax.value}}</span>` + (pd ? ` / <span style="color:#e53935;">+DI ${{pd.value}}</span>` : '') + (md ? ` / <span style="color:#1e88e5;">-DI ${{md.value}}</span>` : '');
         }}
 
-        chart.subscribeCrosshairMove(updateInfo);
-        updateInfo(null);
+        allCharts.forEach((c) => c.subscribeCrosshairMove(updateAllInfo));
+        updateAllInfo(null);
 
         window.addEventListener('resize', () => {{
-          chart.applyOptions({{ width: container.clientWidth }});
+          allCharts.forEach((c, idx) => {{
+            const el = [mainEl, rsiEl, macdEl, stochEl, adxEl][idx];
+            c.applyOptions({{ width: el.clientWidth }});
+          }});
         }});
       </script>
     </body>
     </html>
     """
-    components.html(html, height=height + 10, scrolling=False)
+    components.html(html, height=height + 20, scrolling=False)
 
 
 @st.fragment(run_every=1)
@@ -1714,7 +1825,7 @@ if target:
             )
         )
 
-        render_mts_lightweight_chart(tf_df, visible_bars=period_bars, show_opts=show_opts, height=560)
+        render_mts_lightweight_chart(tf_df, visible_bars=period_bars, show_opts=show_opts, height=1120)
 
         st.caption(
             f"📌 **현재 보조지표 요약:** "
