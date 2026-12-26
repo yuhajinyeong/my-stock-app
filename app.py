@@ -41,12 +41,14 @@ def init_dart(api_key):
     if not api_key:
         return None
     try:
-        return opendartreader.OpenDartReader(api_key)
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            return ex.submit(opendartreader.OpenDartReader, api_key).result(timeout=6)
     except Exception:
         return None
 
 
 dart = init_dart(DART_KEY)
+
 
 KIS_APP_KEY = os.getenv("KIS_APP_KEY")
 KIS_APP_SECRET = os.getenv("KIS_APP_SECRET")
