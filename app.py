@@ -1175,7 +1175,7 @@ def collect_entry_markers(
     return markers
 
 
-# --- 신한 SOL증권 MTS 스타일: 메인(타점 마커) + RSI + MACD + 스토캐스틱 + ADX 완전 동기화 차트 ---
+# --- 신한 SOL증권 MTS 스타일: 메인(타점 마커 + 반투명 매물대) + RSI + MACD + 스토캐스틱 + ADX ---
 def render_mts_lightweight_chart(
     df: pd.DataFrame,
     market_name: str = "KOSPI",
@@ -1238,6 +1238,21 @@ def render_mts_lightweight_chart(
         pdi_d.append({"time": t_str, "value": round(float(row["Plus_DI"]), 2)} if pd.notna(row["Plus_DI"]) else {"time": t_str})
         mdi_d.append({"time": t_str, "value": round(float(row["Minus_DI"]), 2)} if pd.notna(row["Minus_DI"]) else {"time": t_str})
 
+    # [복구] 최근 표시 구간 기준 반투명 매물대(Volume Profile) 계산
+    vp_res = calc_volume_profile(df.tail(min(visible_bars, len(df))), bins=20)
+    vp_bars = []
+    poc_price = None
+    if vp_res and not vp_res["vp_df"].empty:
+        max_v = max(1.0, float(vp_res["max_vol"]))
+        poc_price = float(vp_res["poc_price"])
+        for _, vr in vp_res["vp_df"].iterrows():
+            vp_bars.append({
+                "low": float(vr["low"]),
+                "high": float(vr["high"]),
+                "ratio": float(vr["volume"]) / max_v,
+                "is_poc": bool(vr["is_poc"]),
+            })
+
     markers = collect_entry_markers(
         df,
         market_name=market_name,
@@ -1274,6 +1289,9 @@ def render_mts_lightweight_chart(
           padding: 3px 8px; border-left: 1px solid #e5e9f0; border-right: 1px solid #e5e9f0;
           border-top: 1px solid #e5e9f0;
         }}
+        .chart-wrap {{ position: relative; width: 100%; border-left: 1px solid #e5e9f0; border-right: 1px solid #e5e9f0; }}
+        #vp-canvas {{ position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }}
+        #main-chart {{ position: relative; z-index: 2; width: 100%; height: 440px; }}
         .chart-box {{ width: 100%; border-left: 1px solid #e5e9f0; border-right: 1px solid #e5e9f0; }}
         #adx-chart {{ border-bottom: 1px solid #e5e9f0; border-radius: 0 0 8px 8px; }}
         a#tv-attr-logo, [class*="attribution"] {{ display: none !important; visibility: hidden !important; }}
@@ -1286,7 +1304,10 @@ def render_mts_lightweight_chart(
         <span id="i-vol"></span>
         <span id="i-ma"></span>
       </div>
-      <div id="main-chart" class="chart-box" style="height: 440px;"></div>
+      <div class="chart-wrap" style="height: 440px;">
+        <canvas id="vp-canvas"></canvas>
+        <div id="main-chart"></div>
+      </div>
 
       <div class="pane-title">RSI / Signal <span id="v-rsi" style="font-weight:500; margin-left:6px;"></span></div>
       <div id="rsi-chart" class="chart-box" style="height: 135px;"></div>
@@ -1304,6 +1325,8 @@ def render_mts_lightweight_chart(
         const candles = {json.dumps(candles)};
         const volumes = {json.dumps(volumes)};
         const markers = {json.dumps(markers)};
+        const vpBars = {json.dumps(vp_bars)};
+        const pocPrice = {json.dumps(poc_price)};
         const ma5Data = {json.dumps(ma5_d)};
         const ma10Data = {json.dumps(ma10_d)};
         const ma20Data = {json.dumps(ma20_d)};
@@ -1322,11 +1345,11 @@ def render_mts_lightweight_chart(
         const pdiData = {json.dumps(pdi_d)};
         const mdiData = {json.dumps(mdi_d)};
 
-        const baseOpts = (el, showTime) => ({{
+        const baseOpts = (el, showTime, transparentBg = false) => ({{
           width: el.clientWidth,
           height: el.clientHeight,
           layout: {{
-            background: {{ type: 'solid', color: '#ffffff' }},
+            background: {{ type: 'solid', color: transparentBg ? 'transparent' : '#ffffff' }},
             textColor: '#334155',
             fontSize: 10,
             attributionLogo: false,
@@ -1344,7 +1367,7 @@ def render_mts_lightweight_chart(
         }});
 
         const mainEl = document.getElementById('main-chart');
-        const mainChart = LightweightCharts.createChart(mainEl, baseOpts(mainEl, false));
+        const mainChart = LightweightCharts.createChart(mainEl, baseOpts(mainEl, false, true));
         mainChart.priceScale('right').applyOptions({{ scaleMargins: {{ top: 0.08, bottom: 0.25 }} }});
 
         const candleSeries = mainChart.addCandlestickSeries({{
@@ -1354,6 +1377,16 @@ def render_mts_lightweight_chart(
         }});
         candleSeries.setData(candles);
         candleSeries.setMarkers(markers);
+        if (pocPrice !== null) {{
+          candleSeries.createPriceLine({{
+            price: pocPrice,
+            color: 'rgba(100, 116, 139, 0.55)',
+            lineWidth: 1,
+            lineStyle: 2,
+            axisLabelVisible: true,
+            title: 'POC',
+          }});
+        }}
 
         const volSeries = mainChart.addHistogramSeries({{ priceFormat: {{ type: 'volume' }}, priceScaleId: 'vol' }});
         mainChart.priceScale('vol').applyOptions({{ scaleMargins: {{ top: 0.80, bottom: 0.0 }} }});
@@ -1371,6 +1404,33 @@ def render_mts_lightweight_chart(
         }}
         if ({'true' if show_hma else 'false'}) {{
           mainChart.addLineSeries({{ lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(hmaData);
+        }}
+
+        // 차트 뒷쪽 반투명 매물대 그리기 함수
+        const vpCanvas = document.getElementById('vp-canvas');
+        function drawVolumeProfile() {{
+          const w = mainEl.clientWidth;
+          const h = mainEl.clientHeight;
+          vpCanvas.width = w;
+          vpCanvas.height = h;
+          const ctx = vpCanvas.getContext('2d');
+          ctx.clearRect(0, 0, w, h);
+          if (!vpBars.length) return;
+
+          const priceAxisW = 68;
+          const plotRight = w - priceAxisW;
+          const maxBarW = Math.min(plotRight * 0.28, 160);
+
+          vpBars.forEach((b) => {{
+            const yTop = candleSeries.priceToCoordinate(b.high);
+            const yBot = candleSeries.priceToCoordinate(b.low);
+            if (yTop === null || yBot === null) return;
+            const rectY = Math.min(yTop, yBot);
+            const rectH = Math.max(1.5, Math.abs(yBot - yTop) - 1);
+            const barW = b.ratio * maxBarW;
+            ctx.fillStyle = b.is_poc ? 'rgba(99, 102, 241, 0.26)' : 'rgba(148, 163, 184, 0.18)';
+            ctx.fillRect(plotRight - barW, rectY, barW, rectH);
+          }});
         }}
 
         const rsiEl = document.getElementById('rsi-chart');
@@ -1420,12 +1480,14 @@ def render_mts_lightweight_chart(
               if (other.chart !== chart) other.chart.timeScale().setVisibleLogicalRange(range);
             }});
             isSyncingRange = false;
+            requestAnimationFrame(drawVolumeProfile);
           }});
         }});
 
         if (candles.length > 0) {{
           mainChart.timeScale().setVisibleLogicalRange({{ from: {from_idx}, to: {total_bars - 1} + 2 }});
         }}
+        setTimeout(drawVolumeProfile, 120);
 
         const fmt = (n) => n !== undefined && n !== null ? Number(n).toLocaleString('ko-KR') : '-';
         const byTime = (arr, t) => arr.find((x) => x.time === t);
@@ -1499,6 +1561,7 @@ def render_mts_lightweight_chart(
           chartInfos.forEach(({{ chart, el }}) => {{
             chart.applyOptions({{ width: el.clientWidth }});
           }});
+          drawVolumeProfile();
         }});
       </script>
     </body>
