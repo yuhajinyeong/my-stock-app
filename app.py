@@ -35,7 +35,7 @@ load_dotenv(os.path.join(BASE_DIR, ".env"))
 DART_KEY = os.getenv("DART_API_KEY")
 
 
-# --- DART FileExistsError 방지 캐시 초기화 ---
+# --- DART 무한 대기 방지 (최대 6초 타임아웃) + FileExistsError 방지 ---
 @st.cache_resource
 def init_dart(api_key):
     if not api_key:
@@ -48,7 +48,6 @@ def init_dart(api_key):
 
 
 dart = init_dart(DART_KEY)
-
 
 KIS_APP_KEY = os.getenv("KIS_APP_KEY")
 KIS_APP_SECRET = os.getenv("KIS_APP_SECRET")
@@ -257,6 +256,33 @@ def start_kis_websocket(code):
     t.start()
 
 
+# --- KIS 실시간 체결가를 오늘 캔들에 반영하는 헬퍼 ---
+def apply_live_price_to_df(df: pd.DataFrame, code: str) -> tuple[pd.DataFrame, str | None]:
+    mgr = get_kis_manager()
+    live = mgr["live_data"].get(code)
+    if not live or df is None or df.empty:
+        return df, None
+
+    d = df.copy()
+    today_ts = pd.Timestamp(datetime.now().date())
+    p = float(live["price"])
+    v = float(live["vol"])
+
+    if d.index[-1].date() == today_ts.date():
+        idx = d.index[-1]
+        d.loc[idx, "Close"] = p
+        d.loc[idx, "High"] = max(float(d.loc[idx, "High"]), p)
+        d.loc[idx, "Low"] = min(float(d.loc[idx, "Low"]), p)
+        d.loc[idx, "Volume"] = max(float(d.loc[idx, "Volume"]), v)
+    else:
+        new_row = pd.DataFrame(
+            [{"Open": p, "High": p, "Low": p, "Close": p, "Volume": v}],
+            index=[today_ts],
+        )
+        d = pd.concat([d, new_row])
+    return d, live["time"]
+
+
 # 화이트 모드 + 모바일 반응형 CSS
 st.markdown(
     """
@@ -403,6 +429,7 @@ def is_market_bullish(market_name: str, index_dict: dict, ref_date=None) -> bool
         return True
 
 
+# --- [강화된 고승률 필터] 윗꼬리·양봉·AND 교집합 조건 적용 ---
 def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: bool = True) -> dict | None:
     if df is None or len(df) < 65:
         return None
@@ -412,11 +439,21 @@ def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: boo
     close = float(curr["Close"])
     prev_close = float(prev["Close"])
     open_p = float(curr["Open"])
+    high_p = float(curr["High"])
+    low_p = float(curr["Low"])
     chg_today = ((close - prev_close) / prev_close) * 100 if prev_close > 0 else 0.0
+
+    # 캔들 구조(양봉, 윗꼬리 비율)
+    is_bull = close > open_p
+    candle_range = max(1e-9, high_p - low_p)
+    upper_wick_ratio = (high_p - max(open_p, close)) / candle_range
+    body = abs(close - open_p)
+    upper_wick = high_p - max(open_p, close)
 
     ma5 = float(curr["MA5"]) if pd.notna(curr["MA5"]) else close
     ma10 = float(curr["MA10"]) if pd.notna(curr["MA10"]) else close
     ma20 = float(curr["MA20"]) if pd.notna(curr["MA20"]) else close
+    ma20_prev = float(df["MA20"].iloc[-5]) if len(df) >= 25 and pd.notna(df["MA20"].iloc[-5]) else ma20
     ma60 = float(curr["MA60"]) if pd.notna(curr["MA60"]) else close
     ma60_prev = float(df["MA60"].iloc[-6]) if len(df) >= 66 and pd.notna(df["MA60"].iloc[-6]) else ma60
     disparity_20 = (close / ma20) * 100 if ma20 > 0 else 100.0
@@ -424,11 +461,13 @@ def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: boo
     atr = float(curr["ATR"]) if ("ATR" in df.columns and pd.notna(curr["ATR"])) else (close * 0.025)
 
     rsi = float(curr["RSI"]) if pd.notna(curr["RSI"]) else 50.0
+    prev_rsi = float(prev["RSI"]) if pd.notna(prev["RSI"]) else rsi
     stoch_k = float(curr["Stoch_K"]) if pd.notna(curr["Stoch_K"]) else 50.0
     stoch_d = float(curr["Stoch_D"]) if pd.notna(curr["Stoch_D"]) else 50.0
     prev_stoch_k = float(prev["Stoch_K"]) if pd.notna(prev["Stoch_K"]) else 50.0
     prev_stoch_d = float(prev["Stoch_D"]) if pd.notna(prev["Stoch_D"]) else 50.0
 
+    # 과열/급등 추격 방지
     if chg_today >= 12.0 or disparity_20 >= 110.0 or (stoch_k >= 80.0 and rsi >= 70.0):
         return None
 
@@ -444,26 +483,27 @@ def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: boo
     stop_loss = round_to_krx_tick(close - atr * 2.0) if use_atr else round_to_krx_tick(float(df["Low"].iloc[-5:].min()) * 0.98)
     target_price = round_to_krx_tick(close * 1.06)
 
-    is_uptrend = (close > ma20) and (close > ma60) and (ma60 >= ma60_prev * 0.995)
+    # 1) 눌림목 (강화: 20일선 우상향 + 양봉 + 윗꼬리 40% 이하 + 3개 모멘텀 중 2개 이상 동시 충족)
+    is_uptrend = (close > ma20) and (close > ma60) and (ma20 >= ma20_prev) and (ma60 >= ma60_prev * 0.995)
     hma_turn_up = bool((not prev["HMA_Up"]) and curr["HMA_Up"]) if pd.notna(prev["HMA_Up"]) and pd.notna(curr["HMA_Up"]) else False
     near_support = (
         abs(close - ma5) / ma5 <= 0.03
         or abs(close - ma10) / ma10 <= 0.03
         or abs(close - poc_price) / poc_price <= 0.03
     )
-    stoch_gold_low = (stoch_k <= 42) and (prev_stoch_k <= prev_stoch_d) and (stoch_k > stoch_d)
-    rsi_turn = (40 <= rsi <= 60) and (rsi > float(prev["RSI"])) if pd.notna(prev["RSI"]) else False
+    stoch_gold_low = (stoch_k <= 45) and (prev_stoch_k <= prev_stoch_d) and (stoch_k > stoch_d)
+    rsi_turn = (40 <= rsi <= 62) and (rsi > prev_rsi)
+    pullback_triggers = []
+    if hma_turn_up:
+        pullback_triggers.append("HMA상승전환")
+    if stoch_gold_low:
+        pullback_triggers.append("스토캐골든")
+    if rsi_turn:
+        pullback_triggers.append("RSI반등")
 
-    if is_uptrend and near_support and (hma_turn_up or stoch_gold_low or rsi_turn):
+    if is_uptrend and near_support and is_bull and (upper_wick_ratio <= 0.40) and (len(pullback_triggers) >= 2):
         found_tags.append("눌림목")
-        sub = []
-        if hma_turn_up:
-            sub.append("HMA상승전환")
-        if stoch_gold_low:
-            sub.append("스토캐골든")
-        if rsi_turn:
-            sub.append("RSI반등")
-        reasons.append("정배열 지지(" + "+".join(sub) + ")")
+        reasons.append("정배열 지지(" + "+".join(pullback_triggers) + ")")
         if use_atr:
             stop_loss = round_to_krx_tick(close - atr * 2.0)
             target_price = round_to_krx_tick(max(close * 1.06, close + atr * 2.5))
@@ -471,14 +511,15 @@ def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: boo
             stop_loss = round_to_krx_tick(min(ma20, float(df["Low"].iloc[-5:].min())) * 0.98)
             target_price = round_to_krx_tick(max(float(df["High"].iloc[-60:].max()), close * 1.09))
 
-    poc_break = (prev_close <= poc_high) and (close > poc_high) and (close > open_p)
+    # 2) POC돌파 (강화: 거래량 1.8배 + 윗꼬리<몸통 + MACD와 ADX 동시 확인)
+    poc_break = (prev_close <= poc_high) and (close > poc_high) and is_bull and (upper_wick <= body)
     macd_good = (
         pd.notna(curr["MACD"]) and pd.notna(prev["MACD"])
         and ((prev["MACD"] <= prev["MACD_Signal"] and curr["MACD"] > curr["MACD_Signal"]) or (prev["MACD_Hist"] <= 0 and curr["MACD_Hist"] > 0))
     )
     adx_good = pd.notna(curr["ADX"]) and curr["ADX"] >= 18 and curr["Plus_DI"] > curr["Minus_DI"]
 
-    if poc_break and vol_ratio >= 1.5 and (macd_good or adx_good):
+    if poc_break and (vol_ratio >= 1.8) and macd_good and adx_good:
         found_tags.append("POC돌파")
         reasons.append(f"POC({int(round(poc_price)):,}원) 거래량 {vol_ratio:.1f}배 돌파")
         if use_atr:
@@ -488,21 +529,24 @@ def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: boo
             stop_loss = round_to_krx_tick(poc_price * 0.97)
             target_price = round_to_krx_tick(close * 1.12)
 
+    # 3) 낙폭반등 (강화: 거래량 1.2배 양봉 + 전일고가 돌파 또는 5일선 회복 + 바닥신호)
     dd_20 = float(curr["Drawdown_20"]) if pd.notna(curr["Drawdown_20"]) else 0.0
     bb_rebound = pd.notna(curr["BB_Lower"]) and pd.notna(prev["BB_Lower"]) and prev_close <= float(prev["BB_Lower"]) and close > float(curr["BB_Lower"])
-    rsi_oversold_turn = (rsi <= 35) and (rsi > float(prev["RSI"])) if pd.notna(prev["RSI"]) else False
+    rsi_oversold_turn = (rsi <= 35) and (rsi > prev_rsi)
     stoch_oversold_gold = (stoch_k <= 28) and (prev_stoch_k <= prev_stoch_d) and (stoch_k > stoch_d)
+    stop_falling = (close >= float(prev["High"])) or (prev_close < ma5 and close >= ma5)
 
-    if dd_20 <= -12.0 and (close > open_p) and (bb_rebound or rsi_oversold_turn or stoch_oversold_gold):
+    rebound_triggers = []
+    if bb_rebound:
+        rebound_triggers.append("BB하단복귀")
+    if rsi_oversold_turn:
+        rebound_triggers.append("RSI과매도반등")
+    if stoch_oversold_gold:
+        rebound_triggers.append("스토캐바닥골든")
+
+    if (dd_20 <= -12.0) and is_bull and (vol_ratio >= 1.2) and stop_falling and (len(rebound_triggers) >= 1):
         found_tags.append("낙폭반등")
-        sub = []
-        if bb_rebound:
-            sub.append("BB하단복귀")
-        if rsi_oversold_turn:
-            sub.append("RSI과매도반등")
-        if stoch_oversold_gold:
-            sub.append("스토캐바닥골든")
-        reasons.append(f"20일낙폭 {dd_20:.1f}%(" + "+".join(sub) + ")")
+        reasons.append(f"20일낙폭 {dd_20:.1f}%(" + "+".join(rebound_triggers) + ")")
         if use_atr:
             stop_loss = round_to_krx_tick(close - atr * 1.8)
             target_price = round_to_krx_tick(max(close * 1.055, min(ma20, close + atr * 2.5)))
@@ -1086,8 +1130,15 @@ def evaluate_rebound_signals(df):
     return signals, {"MACD": curr["MACD"], "MACD_Signal": curr["MACD_Signal"], "ADX": curr["ADX"], "Plus_DI": curr["Plus_DI"], "Minus_DI": curr["Minus_DI"], "Stoch_K": curr["Stoch_K"], "Stoch_D": curr["Stoch_D"], "RSI": curr["RSI"], "RSI_Signal": curr["RSI_Signal"], "Drawdown_20": curr["Drawdown_20"], "Low_3": curr["Low_3"], "Vol_Ratio5": curr["Vol_Ratio5"]}
 
 
-# --- 진입타점 마커 생성 (캔들 아래 글씨 표시) ---
-def collect_entry_markers(df: pd.DataFrame, vp_lookback: int = 120, cooldown_days: int = 5):
+# --- 진입타점 마커 생성 (지수 상승장 필터 연동 + 캔들 아래 글씨 표시) ---
+def collect_entry_markers(
+    df: pd.DataFrame,
+    market_name: str = "KOSPI",
+    index_dict: dict = None,
+    use_market_filter: bool = True,
+    vp_lookback: int = 120,
+    cooldown_days: int = 5,
+):
     markers = []
     if df is None or len(df) < 65:
         return markers
@@ -1099,10 +1150,13 @@ def collect_entry_markers(df: pd.DataFrame, vp_lookback: int = 120, cooldown_day
     }
 
     last_idx = -999
-    start_idx = max(65, len(df) - 250)  # 최근 1년치 타점 계산 (로딩 속도 최적화)
+    start_idx = max(65, len(df) - 250)
     for i in range(start_idx, len(df)):
         if i - last_idx < cooldown_days:
             continue
+        if use_market_filter and index_dict:
+            if not is_market_bullish(market_name, index_dict, ref_date=df.index[i]):
+                continue
         sub_df = df.iloc[: i + 1]
         res = evaluate_entry_timing(sub_df, vp_lookback=vp_lookback, use_atr=True)
         if not res:
@@ -1122,7 +1176,14 @@ def collect_entry_markers(df: pd.DataFrame, vp_lookback: int = 120, cooldown_day
 
 
 # --- 신한 SOL증권 MTS 스타일: 메인(타점 마커) + RSI + MACD + 스토캐스틱 + ADX 완전 동기화 차트 ---
-def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show_opts: list = None, height: int = 1120):
+def render_mts_lightweight_chart(
+    df: pd.DataFrame,
+    market_name: str = "KOSPI",
+    index_dict: dict = None,
+    visible_bars: int = 125,
+    show_opts: list = None,
+    height: int = 1120,
+):
     show_opts = show_opts or []
 
     candles, volumes = [], []
@@ -1142,7 +1203,6 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
             "color": "rgba(229, 57, 53, 0.55)" if c >= o else "rgba(30, 136, 229, 0.55)",
         })
 
-        # 값이 없어도 time 축을 동일하게 맞춰(whitespace) 오른쪽 끝이 짤리지 않도록 처리
         ma5_d.append({"time": t_str, "value": round(float(row["MA5"]))} if pd.notna(row["MA5"]) else {"time": t_str})
         ma10_d.append({"time": t_str, "value": round(float(row["MA10"]))} if pd.notna(row["MA10"]) else {"time": t_str})
         ma20_d.append({"time": t_str, "value": round(float(row["MA20"]))} if pd.notna(row["MA20"]) else {"time": t_str})
@@ -1178,7 +1238,14 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
         pdi_d.append({"time": t_str, "value": round(float(row["Plus_DI"]), 2)} if pd.notna(row["Plus_DI"]) else {"time": t_str})
         mdi_d.append({"time": t_str, "value": round(float(row["Minus_DI"]), 2)} if pd.notna(row["Minus_DI"]) else {"time": t_str})
 
-    markers = collect_entry_markers(df, vp_lookback=120, cooldown_days=5)
+    markers = collect_entry_markers(
+        df,
+        market_name=market_name,
+        index_dict=index_dict,
+        use_market_filter=True,
+        vp_lookback=120,
+        cooldown_days=5,
+    )
 
     total_bars = len(candles)
     from_idx = max(0, total_bars - visible_bars)
@@ -1209,7 +1276,6 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
         }}
         .chart-box {{ width: 100%; border-left: 1px solid #e5e9f0; border-right: 1px solid #e5e9f0; }}
         #adx-chart {{ border-bottom: 1px solid #e5e9f0; border-radius: 0 0 8px 8px; }}
-        /* 트레이딩뷰 로고/링크 완전 숨김 */
         a#tv-attr-logo, [class*="attribution"] {{ display: none !important; visibility: hidden !important; }}
       </style>
     </head>
@@ -1277,7 +1343,6 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
           handleScale: {{ axisPressedMouseMove: true, mouseWheel: true, pinch: true }},
         }});
 
-        // 1. 메인 캔들 + 거래량 차트
         const mainEl = document.getElementById('main-chart');
         const mainChart = LightweightCharts.createChart(mainEl, baseOpts(mainEl, false));
         mainChart.priceScale('right').applyOptions({{ scaleMargins: {{ top: 0.08, bottom: 0.25 }} }});
@@ -1308,7 +1373,6 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
           mainChart.addLineSeries({{ lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(hmaData);
         }}
 
-        // 2. RSI 차트
         const rsiEl = document.getElementById('rsi-chart');
         const rsiChart = LightweightCharts.createChart(rsiEl, baseOpts(rsiEl, false));
         const rsiS = rsiChart.addLineSeries({{ color: '#7e57c2', lineWidth: 1.5, priceLineVisible: false, crosshairMarkerVisible: false }});
@@ -1317,7 +1381,6 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
         rsiS.createPriceLine({{ price: 70, color: 'rgba(229,57,53,0.5)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
         rsiS.createPriceLine({{ price: 30, color: 'rgba(22,163,74,0.6)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
 
-        // 3. MACD 차트
         const macdEl = document.getElementById('macd-chart');
         const macdChart = LightweightCharts.createChart(macdEl, baseOpts(macdEl, false));
         macdChart.addHistogramSeries({{ priceLineVisible: false, lastValueVisible: false }}).setData(macdHistData);
@@ -1325,7 +1388,6 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
         macdS.setData(macdData);
         macdChart.addLineSeries({{ color: '#1e88e5', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(macdSigData);
 
-        // 4. 스토캐스틱 차트
         const stochEl = document.getElementById('stoch-chart');
         const stochChart = LightweightCharts.createChart(stochEl, baseOpts(stochEl, false));
         const stochKS = stochChart.addLineSeries({{ color: '#e53935', lineWidth: 1.4, priceLineVisible: false, crosshairMarkerVisible: false }});
@@ -1334,7 +1396,6 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
         stochKS.createPriceLine({{ price: 80, color: 'rgba(229,57,53,0.5)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
         stochKS.createPriceLine({{ price: 20, color: 'rgba(22,163,74,0.6)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
 
-        // 5. ADX 차트
         const adxEl = document.getElementById('adx-chart');
         const adxChart = LightweightCharts.createChart(adxEl, baseOpts(adxEl, true));
         const adxS = adxChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.4, priceLineVisible: false, crosshairMarkerVisible: false }});
@@ -1342,7 +1403,6 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
         adxChart.addLineSeries({{ color: '#e53935', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(pdiData);
         adxChart.addLineSeries({{ color: '#1e88e5', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(mdiData);
 
-        // --- 모든 차트 X축(이동·확대·축소) 완전 동기화 ---
         const chartInfos = [
           {{ chart: mainChart, series: candleSeries, el: mainEl, data: candles }},
           {{ chart: rsiChart, series: rsiS, el: rsiEl, data: rsiData }},
@@ -1405,7 +1465,6 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
           if (ax && ax.value !== undefined) document.getElementById('v-adx').innerHTML = `<span style="color:#ff8f00;">ADX ${{ax.value}}</span>` + (pd && pd.value !== undefined ? ` / <span style="color:#e53935;">+DI ${{pd.value}}</span>` : '') + (md && md.value !== undefined ? ` / <span style="color:#1e88e5;">-DI ${{md.value}}</span>` : '');
         }}
 
-        // --- 모든 차트를 관통하는 세로 십자선 동기화 ---
         let isSyncingCrosshair = false;
         chartInfos.forEach(({{ chart }}) => {{
           chart.subscribeCrosshairMove((param) => {{
@@ -1446,6 +1505,30 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
     </html>
     """
     components.html(html, height=height + 20, scrolling=False)
+
+
+# --- [신규] 3초마다 실시간 체결가를 합쳐서 장중 타점을 판정하는 Fragment ---
+@st.fragment(run_every=3)
+def render_live_signal_banner(code: str, ohlcv_df: pd.DataFrame, params: dict, market: str, index_dict: dict):
+    df_live, live_time = apply_live_price_to_df(ohlcv_df, code)
+    df_ind = add_technical_indicators(df_live, params)
+    et_live = evaluate_entry_timing(df_ind, vp_lookback=120, use_atr=True)
+    sigs, _ = evaluate_rebound_signals(df_ind)
+    mkt_ok = is_market_bullish(market, index_dict)
+
+    prefix = f"🟢 **[장중 실시간 {live_time} 기준]** " if live_time else "📅 **[종가 확정 기준]** "
+    mkt_note = "" if mkt_ok else " *(주의: 현재 지수 20일선 하회 조정장)*"
+
+    if et_live:
+        st.success(
+            f"{prefix}🎯 **실전 타점 포착 [{et_live['tags']}]:** {et_live['reasons']} "
+            f"| 손절가(ATR) {et_live['stop_loss']:,}원 (-{et_live['risk_pct']}%) "
+            f"| 1차목표가 {et_live['target_price']:,}원 (손익비 1:{et_live['rr_ratio']}){mkt_note}"
+        )
+    elif sigs:
+        st.info(f"{prefix}ℹ️ **보조 매수신호 ({len(sigs)}개):** " + " | ".join(sigs) + mkt_note)
+    else:
+        st.info(f"{prefix}현재 기준으로 강화된 3대 실전 타점(눌림목/POC돌파/낙폭반등)이 포착되지 않았습니다.{mkt_note}")
 
 
 @st.fragment(run_every=1)
@@ -1797,7 +1880,7 @@ if target:
 
     df_daily_ind = add_technical_indicators(ohlcv, params)
     df_daily_ind, bt_stats = analyze_past_rebound_patterns(df_daily_ind, forward_days=5, target_pct=2.0)
-    sigs, m = evaluate_rebound_signals(df_daily_ind)
+    _, m = evaluate_rebound_signals(df_daily_ind)
 
     last_close, prev_close = int(df_daily_ind["Close"].iloc[-1]), int(df_daily_ind["Close"].iloc[-2])
     chg_val = last_close - prev_close
@@ -1812,17 +1895,8 @@ if target:
     col3.metric("목표가(+8%)", f"{round_to_krx_tick(last_close * 1.08):,}원")
     col4.metric("수급배수(5일)", f"{m['Vol_Ratio5']:.2f}배")
 
-    et_curr = evaluate_entry_timing(df_daily_ind, vp_lookback=120, use_atr=True)
-    if et_curr:
-        st.success(
-            f"🎯 **실전 타점 포착 [{et_curr['tags']}]:** {et_curr['reasons']} "
-            f"| 손절가(ATR) {et_curr['stop_loss']:,}원 (-{et_curr['risk_pct']}%) "
-            f"| 1차목표가 {et_curr['target_price']:,}원 (손익비 1:{et_curr['rr_ratio']})"
-        )
-    elif sigs:
-        st.info(f"ℹ️ **보조 매수신호 ({len(sigs)}개):** " + " | ".join(sigs))
-    else:
-        st.info("ℹ️ 현재 기준으로 뚜렷한 3대 실전 타점(눌림목/POC돌파/낙폭반등)이 포착되지 않았습니다.")
+    # 3초마다 갱신되는 실시간 장중 타점 배너
+    render_live_signal_banner(code, ohlcv, params, market, market_indices)
 
     tab1, tab3, tab4, tab5, tab6 = st.tabs([
         "📉 1. MTS 통합 차트",
@@ -1865,7 +1939,14 @@ if target:
             )
         )
 
-        render_mts_lightweight_chart(tf_df, visible_bars=period_bars, show_opts=show_opts, height=1120)
+        render_mts_lightweight_chart(
+            tf_df,
+            market_name=market,
+            index_dict=market_indices,
+            visible_bars=period_bars,
+            show_opts=show_opts,
+            height=1120,
+        )
 
         st.caption(
             f"📌 **현재 보조지표 요약:** "
@@ -1889,7 +1970,7 @@ if target:
             except Exception as e:
                 st.warning(f"DART 공시 조회 오류: {e}")
         else:
-            st.warning("DART_API_KEY가 설정되어 있지 않거나 초기화 중 오류가 발생했습니다.")
+            st.warning("DART API 연결이 지연되었거나 키가 설정되어 있지 않습니다.")
 
     with tab4:
         st.subheader("최신 뉴스 및 투자 심리 간이 진단")
