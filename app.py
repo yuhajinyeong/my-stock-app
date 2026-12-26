@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timedelta
 import json
 import os
@@ -32,7 +33,20 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 DART_KEY = os.getenv("DART_API_KEY")
-dart = opendartreader.OpenDartReader(DART_KEY) if DART_KEY else None
+
+
+# --- [수정] DART FileExistsError 방지 캐시 초기화 ---
+@st.cache_resource
+def init_dart(api_key):
+    if not api_key:
+        return None
+    try:
+        return opendartreader.OpenDartReader(api_key)
+    except Exception:
+        return None
+
+
+dart = init_dart(DART_KEY)
 
 KIS_APP_KEY = os.getenv("KIS_APP_KEY")
 KIS_APP_SECRET = os.getenv("KIS_APP_SECRET")
@@ -319,9 +333,7 @@ def round_to_krx_tick(price):
     return int(round(price / tick) * tick)
 
 
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-
-
+# --- [수정] 타임아웃(8초/6초) + 백업 종목 리스트 ---
 @st.cache_data(ttl=3600)
 def get_krx_list():
     def _fetch():
@@ -336,7 +348,6 @@ def get_krx_list():
     except (FuturesTimeoutError, Exception):
         pass
 
-    # KRX 접속 지연/차단 시 즉시 화면이 열리도록 하는 주요 종목 백업 목록
     fallback = [
         {"Code": "005930", "Name": "삼성전자", "Market": "KOSPI", "Marcap": 0, "Amount": 0},
         {"Code": "000660", "Name": "SK하이닉스", "Market": "KOSPI", "Marcap": 0, "Amount": 0},
@@ -371,8 +382,6 @@ def get_market_index_data(start_date: str):
         except (FuturesTimeoutError, Exception):
             pass
     return out
-
-
 
 
 def is_market_bullish(market_name: str, index_dict: dict, ref_date=None) -> bool:
@@ -1075,7 +1084,7 @@ def evaluate_rebound_signals(df):
     return signals, {"MACD": curr["MACD"], "MACD_Signal": curr["MACD_Signal"], "ADX": curr["ADX"], "Plus_DI": curr["Plus_DI"], "Minus_DI": curr["Minus_DI"], "Stoch_K": curr["Stoch_K"], "Stoch_D": curr["Stoch_D"], "RSI": curr["RSI"], "RSI_Signal": curr["RSI_Signal"], "Drawdown_20": curr["Drawdown_20"], "Low_3": curr["Low_3"], "Vol_Ratio5": curr["Vol_Ratio5"]}
 
 
-# --- [신규] 신한 SOL증권 MTS 스타일 TradingView Lightweight Charts 렌더러 ---
+# --- 신한 SOL증권 MTS 스타일 TradingView Lightweight Charts 렌더러 ---
 def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show_opts: list = None, height: int = 560):
     show_opts = show_opts or []
 
@@ -1233,7 +1242,6 @@ def render_mts_lightweight_chart(df: pd.DataFrame, visible_bars: int = 125, show
           hmaS.setData(hmaData);
         }}
 
-        // 초기 보기 범위 설정
         if (candles.length > 0) {{
           chart.timeScale().setVisibleLogicalRange({{ from: {from_idx}, to: {total_bars - 1} + 2 }});
         }}
@@ -1730,7 +1738,7 @@ if target:
             except Exception as e:
                 st.warning(f"DART 공시 조회 오류: {e}")
         else:
-            st.warning("DART_API_KEY가 설정되어 있지 않습니다.")
+            st.warning("DART_API_KEY가 설정되어 있지 않거나 초기화 중 오류가 발생했습니다.")
 
     with tab4:
         st.subheader("최신 뉴스 및 투자 심리 간이 진단")
