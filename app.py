@@ -1507,7 +1507,7 @@ def render_mts_lightweight_chart(
     components.html(html, height=height + 20, scrolling=False)
 
 
-# --- [신규] 3초마다 실시간 체결가를 합쳐서 장중 타점을 판정하는 Fragment ---
+# --- 3초마다 실시간 체결가를 합쳐서 장중 타점을 판정하는 Fragment ---
 @st.fragment(run_every=3)
 def render_live_signal_banner(code: str, ohlcv_df: pd.DataFrame, params: dict, market: str, index_dict: dict):
     df_live, live_time = apply_live_price_to_df(ohlcv_df, code)
