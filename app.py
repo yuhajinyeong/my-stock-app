@@ -1723,6 +1723,7 @@ with st.sidebar:
     scan_mode = st.radio(
         "검색 전략 선택",
         [
+            "🏆 최종 매수 가능 종목 (자동 검증)",
             "🎯 고승률 실전 타점 스캐너",
             "🔥 100점 스코어링 스캐너 (수급+추세+모멘텀)",
             "반등 초입 스캐너 (지표 기반)",
@@ -1731,7 +1732,15 @@ with st.sidebar:
         ],
     )
 
-    if scan_mode == "🎯 고승률 실전 타점 스캐너":
+    if scan_mode == "🏆 최종 매수 가능 종목 (자동 검증)":
+        pro_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 100, 40, step=10, key="pro_scan_cnt")
+        pro_min_score = st.slider("최소 100점 스코어", 30, 80, 50, step=5, key="pro_min_sc")
+        pro_min_win = st.slider("최소 백테스트 승률(%)", 30, 80, 50, step=5, key="pro_min_win")
+        pro_min_pf = st.slider("최소 백테스트 손익비(PF)", 0.8, 3.0, 1.2, step=0.1, key="pro_min_pf")
+        pro_use_mkt = st.checkbox("지수 20일선 상승장 필터 적용", value=True, key="pro_use_mkt")
+        run_unified_btn = st.button("최종 매수 가능 종목 찾기", type="primary", use_container_width=True)
+
+    elif scan_mode == "🎯 고승률 실전 타점 스캐너":
         et_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 150, 60, step=10, key="et_scan_cnt")
         et_min_amt_eok = st.number_input("최소 거래대금 (억 원)", min_value=0, max_value=5000, value=100, step=50, key="et_min_amt")
         et_filter_types = st.multiselect(
@@ -1817,7 +1826,93 @@ if run_unified_btn:
     found = []
     chg_col = "ChangesRatio" if "ChangesRatio" in df_krx.columns else ("ChagesRatio" if "ChagesRatio" in df_krx.columns else None)
 
-    if scan_mode == "🎯 고승률 실전 타점 스캐너":
+    if scan_mode == "🏆 최종 매수 가능 종목 (자동 검증)":
+        base_df = df_krx.copy()
+        if "Amount" in base_df.columns:
+            base_df = base_df[base_df["Amount"] >= 100 * 1_0000_0000]
+        base_df = base_df[~base_df["Name"].str.contains("스팩|ETN|ETF|리츠", na=False)]
+        candidates = base_df.sort_values(by="Amount", ascending=False).head(pro_scan_count)
+
+        start_pro_day = (datetime.now() - timedelta(days=400)).strftime("%Y-%m-%d")
+        prog = st.progress(0, text="5단계 조건(타점+수급+화살표+백테스팅) 자동 검증 중...")
+        total = len(candidates)
+
+        for idx, (_, row) in enumerate(candidates.iterrows()):
+            p_code, p_name = row["Code"], row["Name"]
+            p_mkt = row["Market"] if "Market" in row else "KOSPI"
+            chg_val = round(float(row[chg_col]), 2) if chg_col and pd.notna(row[chg_col]) else 0.0
+
+            if pro_use_mkt and not is_market_bullish(p_mkt, market_indices):
+                prog.progress((idx + 1) / max(1, total), text=f"지수필터 제외: {p_name} ({p_mkt})")
+                continue
+
+            try:
+                p_ohlcv = fdr.DataReader(p_code, start_pro_day)
+                if p_ohlcv.empty or len(p_ohlcv) < 120:
+                    continue
+
+                df_p = add_technical_indicators(p_ohlcv, params)
+                # 1) 강화된 3대 실전 타점 확인
+                res_et = evaluate_entry_timing(df_p, vp_lookback=120, use_atr=True)
+                if not res_et:
+                    continue
+
+                # 2) 100점 스코어링 확인
+                sc_res = calculate_stock_score(p_ohlcv, investor_df=None, price_info={})
+                if sc_res["total_score"] < pro_min_score:
+                    continue
+
+                # 3) 당일 매수 추정 거래량 비율 확인
+                last_r = p_ohlcv.iloc[-1]
+                rng = float(last_r["High"]) - float(last_r["Low"])
+                buy_ratio = ((float(last_r["Close"]) - float(last_r["Low"])) / rng) if rng > 0 else 0.5
+                buy_pct = round(buy_ratio * 100, 1)
+                if buy_pct < 55.0:
+                    continue
+
+                # 4) 과거 1년 백테스팅(승률/손익비) 검증
+                _, bt_sum, _ = run_entry_timing_backtest(
+                    df_p,
+                    market_name=p_mkt,
+                    index_dict=market_indices,
+                    lookback_days=250,
+                    hold_days=10,
+                    min_rr=1.0,
+                    use_market_filter=False,
+                    use_atr=True,
+                    use_partial_tp=True,
+                )
+                if "message" in bt_sum:
+                    continue
+                if bt_sum["win_rate"] < pro_min_win or bt_sum["profit_factor"] < pro_min_pf:
+                    continue
+
+                found.append({
+                    "종목명": p_name,
+                    "시장": p_mkt,
+                    "코드": p_code,
+                    "타점유형": res_et["tags"],
+                    "100점점수": sc_res["total_score"],
+                    "백테승률(%)": bt_sum["win_rate"],
+                    "손익비(PF)": bt_sum["profit_factor"],
+                    "매수비율(%)": buy_pct,
+                    "현재가": int(p_ohlcv["Close"].iloc[-1]),
+                    "등락률(%)": chg_val,
+                    "손절가(ATR)": res_et["stop_loss"],
+                    "1차목표가": res_et["target_price"],
+                    "포착근거": res_et["reasons"],
+                })
+            except Exception:
+                pass
+            prog.progress((idx + 1) / max(1, total), text=f"자동 검증 ({idx + 1}/{total}): {p_name}")
+        prog.empty()
+        st.session_state["unified_mode_label"] = "🏆 최종 매수 가능 종목"
+        st.session_state["unified_results"] = (
+            pd.DataFrame(found).sort_values(by=["백테승률(%)", "손익비(PF)", "100점점수"], ascending=[False, False, False]).reset_index(drop=True)
+            if found else pd.DataFrame()
+        )
+
+    elif scan_mode == "🎯 고승률 실전 타점 스캐너":
         base_df = df_krx.copy()
         if "Amount" in base_df.columns:
             base_df = base_df[base_df["Amount"] >= et_min_amt_eok * 1_0000_0000]
