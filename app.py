@@ -1174,7 +1174,7 @@ def collect_entry_markers(
     return markers
 
 
-# --- 보조지표 화살표 마커 생성 (모든 상향돌파 빨간색 ▲ / 하향돌파 파란색 ▼, 라인 겹침 방지) ---
+# --- 보조지표 화살표 마커 생성 (RSI 시그널선 돌파로 뭉침 제거, 모든 상향돌파 빨간색 ▲ / 하향돌파 파란색 ▼) ---
 def collect_indicator_markers(df: pd.DataFrame):
     rsi_m, macd_m, stoch_m, adx_m = [], [], [], []
     if df is None or len(df) < 30:
@@ -1186,11 +1186,11 @@ def collect_indicator_markers(df: pd.DataFrame):
         prev = df.iloc[i - 1]
         t_str = df.index[i].strftime("%Y-%m-%d")
 
-        # RSI 화살표 (과매도 반등: 빨간 ▲ / 과매수 꺾임: 파란 ▼)
-        if pd.notna(curr["RSI"]) and pd.notna(prev["RSI"]):
-            if prev["RSI"] <= 35 and curr["RSI"] > prev["RSI"]:
+        # [수정] RSI: 시그널선 상향/하향 돌파 (뭉침 제거)
+        if pd.notna(curr["RSI"]) and pd.notna(curr["RSI_Signal"]) and pd.notna(prev["RSI"]) and pd.notna(prev["RSI_Signal"]):
+            if curr["RSI"] <= 45 and prev["RSI"] <= prev["RSI_Signal"] and curr["RSI"] > curr["RSI_Signal"]:
                 rsi_m.append({"time": t_str, "position": "belowBar", "color": "#e53935", "shape": "arrowUp", "size": 1, "text": ""})
-            elif prev["RSI"] >= 70 and curr["RSI"] < prev["RSI"]:
+            elif curr["RSI"] >= 60 and prev["RSI"] >= prev["RSI_Signal"] and curr["RSI"] < curr["RSI_Signal"]:
                 rsi_m.append({"time": t_str, "position": "aboveBar", "color": "#1e88e5", "shape": "arrowDown", "size": 1, "text": ""})
 
         # MACD 화살표 (골든크로스: 빨간 ▲ / 데드크로스: 파란 ▼)
@@ -1217,7 +1217,7 @@ def collect_indicator_markers(df: pd.DataFrame):
     return rsi_m, macd_m, stoch_m, adx_m
 
 
-# --- 모든 스캐너 동일 표시: 메인(이평선+볼린저+HMA+반투명 매물대+진입타점) + 보조지표 4종(화살표 복구) ---
+# --- 모든 스캐너 동일 표시: 메인(이평선+볼린저+HMA+반투명 매물대+진입타점) + 보조지표 4종(정확한 화살표 위치) ---
 def render_mts_lightweight_chart(
     df: pd.DataFrame,
     market_name: str = "KOSPI",
@@ -1433,7 +1433,6 @@ def render_mts_lightweight_chart(
         mainChart.priceScale('vol').applyOptions({{ scaleMargins: {{ top: 0.80, bottom: 0.0 }} }});
         volSeries.setData(volumes);
 
-        // 항상 모든 추세선/이평선/볼린저밴드/HMA 표시 (스캐너 무관 동일)
         mainChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(ma5Data);
         mainChart.addLineSeries({{ color: '#00897b', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(ma10Data);
         mainChart.addLineSeries({{ color: '#d81b60', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(ma20Data);
@@ -1498,8 +1497,10 @@ def render_mts_lightweight_chart(
         const adxChart = LightweightCharts.createChart(adxEl, baseOpts(adxEl, true));
         const adxS = adxChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.4, priceLineVisible: false, crosshairMarkerVisible: false }});
         adxS.setData(adxData);
-        adxS.setMarkers(adxMarkers);
-        adxChart.addLineSeries({{ color: '#e53935', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(pdiData);
+        // [수정] ADX 마커를 주황선(adxS)이 아닌 실제 교차선(pdiS, 빨간 +DI 선)으로 이동
+        const pdiS = adxChart.addLineSeries({{ color: '#e53935', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }});
+        pdiS.setData(pdiData);
+        pdiS.setMarkers(adxMarkers);
         adxChart.addLineSeries({{ color: '#1e88e5', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(mdiData);
 
         const chartInfos = [
