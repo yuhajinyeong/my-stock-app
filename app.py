@@ -1186,7 +1186,7 @@ def collect_indicator_markers(df: pd.DataFrame):
         prev = df.iloc[i - 1]
         t_str = df.index[i].strftime("%Y-%m-%d")
 
-        # [수정] RSI: 시그널선 상향/하향 돌파 (뭉침 제거)
+        # RSI: 시그널선 상향/하향 돌파 (뭉침 제거)
         if pd.notna(curr["RSI"]) and pd.notna(curr["RSI_Signal"]) and pd.notna(prev["RSI"]) and pd.notna(prev["RSI_Signal"]):
             if curr["RSI"] <= 45 and prev["RSI"] <= prev["RSI_Signal"] and curr["RSI"] > curr["RSI_Signal"]:
                 rsi_m.append({"time": t_str, "position": "belowBar", "color": "#e53935", "shape": "arrowUp", "size": 1, "text": ""})
@@ -1217,15 +1217,31 @@ def collect_indicator_markers(df: pd.DataFrame):
     return rsi_m, macd_m, stoch_m, adx_m
 
 
-# --- 모든 스캐너 동일 표시: 메인(이평선+볼린저+HMA+반투명 매물대+진입타점) + 보조지표 4종(정확한 화살표 위치) ---
+# --- 메인(ON/OFF + 동적 매물대 + 거래량 매수/매도 분리 + 진입타점) + 보조지표 4종(화살표) ---
 def render_mts_lightweight_chart(
     df: pd.DataFrame,
     market_name: str = "KOSPI",
     index_dict: dict = None,
     visible_bars: int = 125,
+    show_opts: list = None,
     height: int = 1120,
 ):
-    candles, volumes = [], []
+    show_opts = show_opts if show_opts is not None else [
+        "이평선(5·10·20·60)",
+        "볼린저밴드",
+        "HMA",
+        "반투명 매물대(POC)",
+        "진입타점 마커",
+        "보조지표 화살표",
+    ]
+    show_ma = "이평선(5·10·20·60)" in show_opts
+    show_bb = "볼린저밴드" in show_opts
+    show_hma = "HMA" in show_opts
+    show_vp = "반투명 매물대(POC)" in show_opts
+    show_entry = "진입타점 마커" in show_opts
+    show_ind_arrows = "보조지표 화살표" in show_opts
+
+    candles, buy_vols, sell_vols = [], [], []
     ma5_d, ma10_d, ma20_d, ma60_d, bb_u_d, bb_l_d, hma_d = [], [], [], [], [], [], []
     rsi_d, rsi_sig_d = [], []
     macd_d, macd_sig_d, macd_hist_d = [], [], []
@@ -1236,11 +1252,14 @@ def render_mts_lightweight_chart(
         t_str = ts.strftime("%Y-%m-%d")
         o, h, l, c, v = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"]), float(row["Volume"])
         candles.append({"time": t_str, "open": round(o), "high": round(h), "low": round(l), "close": round(c)})
-        volumes.append({
-            "time": t_str,
-            "value": round(v),
-            "color": "rgba(229, 57, 53, 0.55)" if c >= o else "rgba(30, 136, 229, 0.55)",
-        })
+
+        # 거래량 매수(빨강) / 매도(파랑) 추정 비율 분리: (종가-저가)/(고가-저가)
+        rng = h - l
+        buy_ratio = (c - l) / rng if rng > 0 else (1.0 if c >= o else 0.0)
+        buy_ratio = max(0.0, min(1.0, buy_ratio))
+        buy_v = round(v * buy_ratio)
+        sell_vols.append({"time": t_str, "value": round(v), "color": "rgba(30, 136, 229, 0.55)"})
+        buy_vols.append({"time": t_str, "value": buy_v, "color": "rgba(229, 57, 53, 0.72)"})
 
         ma5_d.append({"time": t_str, "value": round(float(row["MA5"]))} if pd.notna(row["MA5"]) else {"time": t_str})
         ma10_d.append({"time": t_str, "value": round(float(row["MA10"]))} if pd.notna(row["MA10"]) else {"time": t_str})
@@ -1249,11 +1268,7 @@ def render_mts_lightweight_chart(
         bb_u_d.append({"time": t_str, "value": round(float(row["BB_Upper"]))} if pd.notna(row["BB_Upper"]) else {"time": t_str})
         bb_l_d.append({"time": t_str, "value": round(float(row["BB_Lower"]))} if pd.notna(row["BB_Lower"]) else {"time": t_str})
         if pd.notna(row["HMA"]):
-            hma_d.append({
-                "time": t_str,
-                "value": round(float(row["HMA"])),
-                "color": "#00b050" if bool(row["HMA_Up"]) else "#0066ff",
-            })
+            hma_d.append({"time": t_str, "value": round(float(row["HMA"])), "color": "#00b050" if bool(row["HMA_Up"]) else "#0066ff"})
         else:
             hma_d.append({"time": t_str})
 
@@ -1263,11 +1278,7 @@ def render_mts_lightweight_chart(
         macd_sig_d.append({"time": t_str, "value": round(float(row["MACD_Signal"]), 2)} if pd.notna(row["MACD_Signal"]) else {"time": t_str})
         if pd.notna(row["MACD_Hist"]):
             hv = float(row["MACD_Hist"])
-            macd_hist_d.append({
-                "time": t_str,
-                "value": round(hv, 2),
-                "color": "rgba(229, 57, 53, 0.45)" if hv >= 0 else "rgba(30, 136, 229, 0.45)",
-            })
+            macd_hist_d.append({"time": t_str, "value": round(hv, 2), "color": "rgba(229, 57, 53, 0.45)" if hv >= 0 else "rgba(30, 136, 229, 0.45)"})
         else:
             macd_hist_d.append({"time": t_str})
 
@@ -1277,30 +1288,14 @@ def render_mts_lightweight_chart(
         pdi_d.append({"time": t_str, "value": round(float(row["Plus_DI"]), 2)} if pd.notna(row["Plus_DI"]) else {"time": t_str})
         mdi_d.append({"time": t_str, "value": round(float(row["Minus_DI"]), 2)} if pd.notna(row["Minus_DI"]) else {"time": t_str})
 
-    vp_res = calc_volume_profile(df.tail(min(visible_bars, len(df))), bins=20)
-    vp_bars = []
-    poc_price = None
-    if vp_res and not vp_res["vp_df"].empty:
-        max_v = max(1.0, float(vp_res["max_vol"]))
-        poc_price = float(vp_res["poc_price"])
-        for _, vr in vp_res["vp_df"].iterrows():
-            vp_bars.append({
-                "low": float(vr["low"]),
-                "high": float(vr["high"]),
-                "ratio": float(vr["volume"]) / max_v,
-                "is_poc": bool(vr["is_poc"]),
-            })
-
     markers = collect_entry_markers(
-        df,
-        market_name=market_name,
-        index_dict=index_dict,
-        use_market_filter=True,
-        vp_lookback=120,
-        cooldown_days=5,
-    )
+        df, market_name=market_name, index_dict=index_dict, use_market_filter=True, vp_lookback=120, cooldown_days=5
+    ) if show_entry else []
 
-    rsi_markers, macd_markers, stoch_markers, adx_markers = collect_indicator_markers(df)
+    if show_ind_arrows:
+        rsi_markers, macd_markers, stoch_markers, adx_markers = collect_indicator_markers(df)
+    else:
+        rsi_markers, macd_markers, stoch_markers, adx_markers = [], [], [], []
 
     total_bars = len(candles)
     from_idx = max(0, total_bars - visible_bars)
@@ -1360,14 +1355,15 @@ def render_mts_lightweight_chart(
 
       <script>
         const candles = {json.dumps(candles)};
-        const volumes = {json.dumps(volumes)};
+        const sellVols = {json.dumps(sell_vols)};
+        const buyVols = {json.dumps(buy_vols)};
         const markers = {json.dumps(markers)};
         const rsiMarkers = {json.dumps(rsi_markers)};
         const macdMarkers = {json.dumps(macd_markers)};
         const stochMarkers = {json.dumps(stoch_markers)};
         const adxMarkers = {json.dumps(adx_markers)};
-        const vpBars = {json.dumps(vp_bars)};
-        const pocPrice = {json.dumps(poc_price)};
+        const showVP = {'true' if show_vp else 'false'};
+
         const ma5Data = {json.dumps(ma5_d)};
         const ma10Data = {json.dumps(ma10_d)};
         const ma20Data = {json.dumps(ma20_d)};
@@ -1417,9 +1413,95 @@ def render_mts_lightweight_chart(
           wickUpColor: '#e53935', wickDownColor: '#1e88e5',
         }});
         candleSeries.setData(candles);
-        candleSeries.setMarkers(markers);
-        if (pocPrice !== null) {{
-          candleSeries.createPriceLine({{
+        if (markers.length) candleSeries.setMarkers(markers);
+
+        // 거래량 매수(빨강) / 매도(파랑) 색깔 분리
+        const totalVolSeries = mainChart.addHistogramSeries({{ priceFormat: {{ type: 'volume' }}, priceScaleId: 'vol' }});
+        const buyVolSeries = mainChart.addHistogramSeries({{ priceFormat: {{ type: 'volume' }}, priceScaleId: 'vol', priceLineVisible: false, lastValueVisible: false }});
+        mainChart.priceScale('vol').applyOptions({{ scaleMargins: {{ top: 0.80, bottom: 0.0 }} }});
+        totalVolSeries.setData(sellVols);
+        buyVolSeries.setData(buyVols);
+
+        if ({'true' if show_ma else 'false'}) {{
+          mainChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(ma5Data);
+          mainChart.addLineSeries({{ color: '#00897b', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(ma10Data);
+          mainChart.addLineSeries({{ color: '#d81b60', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(ma20Data);
+          mainChart.addLineSeries({{ color: '#5e35b1', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(ma60Data);
+        }}
+        if ({'true' if show_bb else 'false'}) {{
+          mainChart.addLineSeries({{ color: 'rgba(100,116,139,0.6)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(bbUpperData);
+          mainChart.addLineSeries({{ color: 'rgba(100,116,139,0.6)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(bbLowerData);
+        }}
+        if ({'true' if show_hma else 'false'}) {{
+          mainChart.addLineSeries({{ lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(hmaData);
+        }}
+
+        // [동적 매물대] 현재 화면에 보이는 캔들 범위에 맞춰 실시간 재계산 + POC 선 표시
+        const vpCanvas = document.getElementById('vp-canvas');
+        let pocLine = null;
+        function drawVolumeProfile() {{
+          const w = mainEl.clientWidth;
+          const h = mainEl.clientHeight;
+          vpCanvas.width = w;
+          vpCanvas.height = h;
+          const ctx = vpCanvas.getContext('2d');
+          ctx.clearRect(0, 0, w, h);
+
+          if (!showVP || !candles.length) {{
+            if (pocLine) {{ candleSeries.removePriceLine(pocLine); pocLine = null; }}
+            return;
+          }}
+
+          const range = mainChart.timeScale().getVisibleLogicalRange();
+          const startIdx = range ? Math.max(0, Math.floor(range.from)) : 0;
+          const endIdx = range ? Math.min(candles.length - 1, Math.ceil(range.to)) : candles.length - 1;
+          if (endIdx <= startIdx) return;
+
+          let minP = Infinity, maxP = -Infinity;
+          for (let i = startIdx; i <= endIdx; i++) {{
+            if (candles[i].low < minP) minP = candles[i].low;
+            if (candles[i].high > maxP) maxP = candles[i].high;
+          }}
+          if (!isFinite(minP) || !isFinite(maxP) || minP >= maxP) return;
+
+          const bins = 20;
+          const step = (maxP - minP) / bins;
+          const volBins = new Array(bins).fill(0);
+          for (let i = startIdx; i <= endIdx; i++) {{
+            const c = candles[i];
+            const v = sellVols[i] ? sellVols[i].value : 0;
+            const tp = (c.high + c.low + c.close) / 3.0;
+            let bIdx = Math.floor((tp - minP) / step);
+            bIdx = Math.max(0, Math.min(bins - 1, bIdx));
+            volBins[bIdx] += v;
+          }}
+
+          let maxV = 0, pocIdx = 0;
+          for (let b = 0; b < bins; b++) {{
+            if (volBins[b] > maxV) {{ maxV = volBins[b]; pocIdx = b; }}
+          }}
+          if (maxV <= 0) return;
+
+          const priceAxisW = 68;
+          const plotRight = w - priceAxisW;
+          const maxBarW = Math.min(plotRight * 0.28, 160);
+
+          for (let b = 0; b < bins; b++) {{
+            const lowP = minP + b * step;
+            const highP = lowP + step;
+            const yTop = candleSeries.priceToCoordinate(highP);
+            const yBot = candleSeries.priceToCoordinate(lowP);
+            if (yTop === null || yBot === null) continue;
+            const rectY = Math.min(yTop, yBot);
+            const rectH = Math.max(1.5, Math.abs(yBot - yTop) - 1);
+            const barW = (volBins[b] / maxV) * maxBarW;
+            ctx.fillStyle = (b === pocIdx) ? 'rgba(99, 102, 241, 0.28)' : 'rgba(148, 163, 184, 0.18)';
+            ctx.fillRect(plotRight - barW, rectY, barW, rectH);
+          }}
+
+          const pocPrice = minP + (pocIdx + 0.5) * step;
+          if (pocLine) {{ candleSeries.removePriceLine(pocLine); }}
+          pocLine = candleSeries.createPriceLine({{
             price: pocPrice,
             color: 'rgba(100, 116, 139, 0.55)',
             lineWidth: 1,
@@ -1429,49 +1511,11 @@ def render_mts_lightweight_chart(
           }});
         }}
 
-        const volSeries = mainChart.addHistogramSeries({{ priceFormat: {{ type: 'volume' }}, priceScaleId: 'vol' }});
-        mainChart.priceScale('vol').applyOptions({{ scaleMargins: {{ top: 0.80, bottom: 0.0 }} }});
-        volSeries.setData(volumes);
-
-        mainChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(ma5Data);
-        mainChart.addLineSeries({{ color: '#00897b', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(ma10Data);
-        mainChart.addLineSeries({{ color: '#d81b60', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(ma20Data);
-        mainChart.addLineSeries({{ color: '#5e35b1', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(ma60Data);
-        mainChart.addLineSeries({{ color: 'rgba(100,116,139,0.6)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(bbUpperData);
-        mainChart.addLineSeries({{ color: 'rgba(100,116,139,0.6)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(bbLowerData);
-        mainChart.addLineSeries({{ lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(hmaData);
-
-        const vpCanvas = document.getElementById('vp-canvas');
-        function drawVolumeProfile() {{
-          const w = mainEl.clientWidth;
-          const h = mainEl.clientHeight;
-          vpCanvas.width = w;
-          vpCanvas.height = h;
-          const ctx = vpCanvas.getContext('2d');
-          ctx.clearRect(0, 0, w, h);
-          if (!vpBars.length) return;
-
-          const priceAxisW = 68;
-          const plotRight = w - priceAxisW;
-          const maxBarW = Math.min(plotRight * 0.28, 160);
-
-          vpBars.forEach((b) => {{
-            const yTop = candleSeries.priceToCoordinate(b.high);
-            const yBot = candleSeries.priceToCoordinate(b.low);
-            if (yTop === null || yBot === null) return;
-            const rectY = Math.min(yTop, yBot);
-            const rectH = Math.max(1.5, Math.abs(yBot - yTop) - 1);
-            const barW = b.ratio * maxBarW;
-            ctx.fillStyle = b.is_poc ? 'rgba(99, 102, 241, 0.26)' : 'rgba(148, 163, 184, 0.18)';
-            ctx.fillRect(plotRight - barW, rectY, barW, rectH);
-          }});
-        }}
-
         const rsiEl = document.getElementById('rsi-chart');
         const rsiChart = LightweightCharts.createChart(rsiEl, baseOpts(rsiEl, false));
         const rsiS = rsiChart.addLineSeries({{ color: '#7e57c2', lineWidth: 1.5, priceLineVisible: false, crosshairMarkerVisible: false }});
         rsiS.setData(rsiData);
-        rsiS.setMarkers(rsiMarkers);
+        if (rsiMarkers.length) rsiS.setMarkers(rsiMarkers);
         rsiChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(rsiSigData);
         rsiS.createPriceLine({{ price: 70, color: 'rgba(229,57,53,0.5)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
         rsiS.createPriceLine({{ price: 30, color: 'rgba(22,163,74,0.6)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
@@ -1481,14 +1525,14 @@ def render_mts_lightweight_chart(
         macdChart.addHistogramSeries({{ priceLineVisible: false, lastValueVisible: false }}).setData(macdHistData);
         const macdS = macdChart.addLineSeries({{ color: '#e53935', lineWidth: 1.3, priceLineVisible: false, crosshairMarkerVisible: false }});
         macdS.setData(macdData);
-        macdS.setMarkers(macdMarkers);
+        if (macdMarkers.length) macdS.setMarkers(macdMarkers);
         macdChart.addLineSeries({{ color: '#1e88e5', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(macdSigData);
 
         const stochEl = document.getElementById('stoch-chart');
         const stochChart = LightweightCharts.createChart(stochEl, baseOpts(stochEl, false));
         const stochKS = stochChart.addLineSeries({{ color: '#e53935', lineWidth: 1.4, priceLineVisible: false, crosshairMarkerVisible: false }});
         stochKS.setData(stochKData);
-        stochKS.setMarkers(stochMarkers);
+        if (stochMarkers.length) stochKS.setMarkers(stochMarkers);
         stochChart.addLineSeries({{ color: '#1e88e5', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(stochDData);
         stochKS.createPriceLine({{ price: 80, color: 'rgba(229,57,53,0.5)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
         stochKS.createPriceLine({{ price: 20, color: 'rgba(22,163,74,0.6)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
@@ -1497,10 +1541,9 @@ def render_mts_lightweight_chart(
         const adxChart = LightweightCharts.createChart(adxEl, baseOpts(adxEl, true));
         const adxS = adxChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.4, priceLineVisible: false, crosshairMarkerVisible: false }});
         adxS.setData(adxData);
-        // [수정] ADX 마커를 주황선(adxS)이 아닌 실제 교차선(pdiS, 빨간 +DI 선)으로 이동
         const pdiS = adxChart.addLineSeries({{ color: '#e53935', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }});
         pdiS.setData(pdiData);
-        pdiS.setMarkers(adxMarkers);
+        if (adxMarkers.length) pdiS.setMarkers(adxMarkers);
         adxChart.addLineSeries({{ color: '#1e88e5', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(mdiData);
 
         const chartInfos = [
@@ -1535,7 +1578,8 @@ def render_mts_lightweight_chart(
         function updateAllInfo(tStr) {{
           if (!tStr && candles.length > 0) tStr = candles[candles.length - 1].time;
           const cData = byTime(candles, tStr);
-          const vData = byTime(volumes, tStr);
+          const vData = byTime(sellVols, tStr);
+          const bData = byTime(buyVols, tStr);
           if (!cData) return;
 
           const isUp = cData.close >= cData.open;
@@ -1546,7 +1590,11 @@ def render_mts_lightweight_chart(
             `<span class="lbl">고</span><span class="up">${{fmt(cData.high)}}</span> ` +
             `<span class="lbl">저</span><span class="dn">${{fmt(cData.low)}}</span> ` +
             `<span class="lbl">종</span><span class="${{cls}}">${{fmt(cData.close)}}</span>`;
-          if (vData) document.getElementById('i-vol').innerHTML = `<span class="lbl">거래량</span>${{fmt(vData.value)}}`;
+          if (vData) {{
+            const buyPct = vData.value > 0 && bData ? Math.round((bData.value / vData.value) * 100) : 0;
+            document.getElementById('i-vol').innerHTML =
+              `<span class="lbl">거래량</span>${{fmt(vData.value)}} (<span class="up">매수${{buyPct}}%</span>/<span class="dn">매도${{100 - buyPct}}%</span>)`;
+          }}
 
           const m5 = byTime(ma5Data, tStr), m20 = byTime(ma20Data, tStr), m60 = byTime(ma60Data, tStr);
           document.getElementById('i-ma').innerHTML =
@@ -2022,6 +2070,27 @@ if target:
                 label_visibility="collapsed",
             )
 
+        show_opts = st.multiselect(
+            "표시 항목 ON/OFF",
+            [
+                "이평선(5·10·20·60)",
+                "볼린저밴드",
+                "HMA",
+                "반투명 매물대(POC)",
+                "진입타점 마커",
+                "보조지표 화살표",
+            ],
+            default=[
+                "이평선(5·10·20·60)",
+                "볼린저밴드",
+                "HMA",
+                "반투명 매물대(POC)",
+                "진입타점 마커",
+                "보조지표 화살표",
+            ],
+            label_visibility="collapsed",
+        )
+
         tf_ohlcv = resample_ohlcv(ohlcv, timeframe)
         tf_df = add_technical_indicators(tf_ohlcv, params) if len(tf_ohlcv) >= 30 else df_daily_ind.copy()
 
@@ -2036,12 +2105,12 @@ if target:
             )
         )
 
-        # 어떤 스캐너를 사용하든 모든 차트 항목(이평선·볼린저·HMA·매물대·타점·보조지표 화살표) 동일 표시
         render_mts_lightweight_chart(
             tf_df,
             market_name=market,
             index_dict=market_indices,
             visible_bars=period_bars,
+            show_opts=show_opts,
             height=1120,
         )
 
