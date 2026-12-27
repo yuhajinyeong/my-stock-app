@@ -1786,9 +1786,58 @@ with st.sidebar:
 
     st.divider()
     st.header("🔍 개별 종목 직접 분석")
-    manual_target = st.text_input("종목명 또는 6자리 코드 입력", value=st.session_state["selected_target"])
-    if st.button("개별 종목 분석", use_container_width=True) and manual_target.strip():
-        st.session_state["selected_target"] = manual_target.strip()
+    manual_target = st.text_input(
+        "종목명 또는 6자리 코드 입력 (대소문자 무관)",
+        value="",
+        placeholder="예: naver, NAVER, 삼성, 005930",
+        key="manual_search_input",
+    )
+
+    q = manual_target.strip()
+    if q:
+        q_lower = q.lower()
+        name_series = df_krx["Name"].astype(str)
+        code_series = df_krx["Code"].astype(str)
+        # 대소문자 구분 없이 종목명 또는 코드 포함 검색
+        matched_df = df_krx[
+            name_series.str.lower().str.contains(q_lower, na=False, regex=False)
+            | code_series.str.lower().str.contains(q_lower, na=False, regex=False)
+        ].copy()
+
+        if not matched_df.empty:
+            # 정확히 일치하거나 시작하는 종목을 위로 정렬
+            matched_df["_exact"] = (name_series.loc[matched_df.index].str.lower() == q_lower) | (code_series.loc[matched_df.index] == q)
+            matched_df["_prefix"] = name_series.loc[matched_df.index].str.lower().str.startswith(q_lower)
+            matched_df = matched_df.sort_values(by=["_exact", "_prefix"], ascending=[False, False]).head(8)
+
+            st.caption(f"비슷한 종목 ({len(matched_df)}개) — 클릭 시 바로 분석")
+            for _, m_row in matched_df.iterrows():
+                m_name = str(m_row["Name"])
+                m_code = str(m_row["Code"])
+                m_mkt = str(m_row["Market"]) if "Market" in m_row else ""
+                if st.button(f"{m_name} ({m_code}) · {m_mkt}", key=f"pick_{m_code}", use_container_width=True):
+                    st.session_state["selected_target"] = m_name
+                    st.rerun()
+        else:
+            st.caption("일치하는 종목이 없습니다.")
+
+    if st.button("개별 종목 분석", use_container_width=True) and q:
+        q_lower = q.lower()
+        exact = df_krx[
+            (df_krx["Name"].astype(str).str.lower() == q_lower)
+            | (df_krx["Code"].astype(str).str.lower() == q_lower)
+        ]
+        if not exact.empty:
+            st.session_state["selected_target"] = str(exact["Name"].iloc[0])
+            st.rerun()
+        else:
+            partial = df_krx[
+                df_krx["Name"].astype(str).str.lower().str.contains(q_lower, na=False, regex=False)
+                | df_krx["Code"].astype(str).str.lower().str.contains(q_lower, na=False, regex=False)
+            ]
+            if not partial.empty:
+                st.session_state["selected_target"] = str(partial["Name"].iloc[0])
+                st.rerun()
 
     st.divider()
     st.header("⚙️ 차트 및 지표 설정")
@@ -2109,7 +2158,14 @@ if st.session_state["unified_results"] is not None:
 # --- 개별 종목 상세 분석 ---
 target = st.session_state["selected_target"]
 if target:
-    match = df_krx[df_krx["Code"] == target] if target.isdigit() else df_krx[df_krx["Name"] == target]
+    t_str = str(target).strip()
+    t_lower = t_str.lower()
+    if t_str.isdigit():
+        match = df_krx[df_krx["Code"].astype(str) == t_str]
+    else:
+        match = df_krx[df_krx["Name"].astype(str).str.lower() == t_lower]
+        if match.empty:
+            match = df_krx[df_krx["Name"].astype(str).str.lower().str.contains(t_lower, na=False, regex=False)]
     if match.empty:
         st.error(f"'{target}' 종목을 찾을 수 없습니다. 정확한 종목명이나 6자리 코드를 입력해 주세요.")
         st.stop()
