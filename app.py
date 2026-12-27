@@ -1217,14 +1217,15 @@ def collect_indicator_markers(df: pd.DataFrame):
     return rsi_m, macd_m, stoch_m, adx_m
 
 
-# --- 메인(ON/OFF + 동적 매물대 + 거래량 매수/매도 분리 + 진입타점) + 보조지표 4종(화살표) ---
+# --- 메인(ON/OFF + 동적 매물대 + 거래량 매수/매도 분리 + 진입타점) + 보조지표 4종(화살표) + 외인·기관 수급 막대 ---
 def render_mts_lightweight_chart(
     df: pd.DataFrame,
     market_name: str = "KOSPI",
     index_dict: dict = None,
     visible_bars: int = 125,
     show_opts: list = None,
-    height: int = 1120,
+    inv_df: pd.DataFrame = None,
+    height: int = 1380,
 ):
     show_opts = show_opts if show_opts is not None else [
         "이평선(5·10·20·60)",
@@ -1233,6 +1234,7 @@ def render_mts_lightweight_chart(
         "반투명 매물대(POC)",
         "진입타점 마커",
         "보조지표 화살표",
+        "수급(외인·기관)",
     ]
     show_ma = "이평선(5·10·20·60)" in show_opts
     show_bb = "볼린저밴드" in show_opts
@@ -1240,6 +1242,23 @@ def render_mts_lightweight_chart(
     show_vp = "반투명 매물대(POC)" in show_opts
     show_entry = "진입타점 마커" in show_opts
     show_ind_arrows = "보조지표 화살표" in show_opts
+    show_supply = "수급(외인·기관)" in show_opts
+
+    # 외인·기관 일별 순매수 딕셔너리 생성 (YYYY-MM-DD -> qty)
+    frgn_map, orgn_map = {}, {}
+    if inv_df is not None and not inv_df.empty and "stck_bsop_date" in inv_df.columns:
+        for _, ir in inv_df.iterrows():
+            raw_dt = str(ir.get("stck_bsop_date", "")).strip()
+            if len(raw_dt) == 8:
+                t_key = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]}"
+                try:
+                    frgn_map[t_key] = int(pd.to_numeric(ir.get("frgn_ntby_qty", 0), errors="coerce") or 0)
+                except Exception:
+                    pass
+                try:
+                    orgn_map[t_key] = int(pd.to_numeric(ir.get("orgn_ntby_qty", 0), errors="coerce") or 0)
+                except Exception:
+                    pass
 
     candles, buy_vols, sell_vols = [], [], []
     ma5_d, ma10_d, ma20_d, ma60_d, bb_u_d, bb_l_d, hma_d = [], [], [], [], [], [], []
@@ -1247,6 +1266,7 @@ def render_mts_lightweight_chart(
     macd_d, macd_sig_d, macd_hist_d = [], [], []
     stoch_k_d, stoch_d_d = [], []
     adx_d, pdi_d, mdi_d = [], [], []
+    frgn_d, orgn_d = [], []
 
     for ts, row in df.iterrows():
         t_str = ts.strftime("%Y-%m-%d")
@@ -1288,6 +1308,18 @@ def render_mts_lightweight_chart(
         pdi_d.append({"time": t_str, "value": round(float(row["Plus_DI"]), 2)} if pd.notna(row["Plus_DI"]) else {"time": t_str})
         mdi_d.append({"time": t_str, "value": round(float(row["Minus_DI"]), 2)} if pd.notna(row["Minus_DI"]) else {"time": t_str})
 
+        if t_str in frgn_map:
+            fv = frgn_map[t_str]
+            frgn_d.append({"time": t_str, "value": fv, "color": "rgba(229, 57, 53, 0.72)" if fv >= 0 else "rgba(30, 136, 229, 0.72)"})
+        else:
+            frgn_d.append({"time": t_str})
+
+        if t_str in orgn_map:
+            ov = orgn_map[t_str]
+            orgn_d.append({"time": t_str, "value": ov, "color": "rgba(229, 57, 53, 0.72)" if ov >= 0 else "rgba(30, 136, 229, 0.72)"})
+        else:
+            orgn_d.append({"time": t_str})
+
     markers = collect_entry_markers(
         df, market_name=market_name, index_dict=index_dict, use_market_filter=True, vp_lookback=120, cooldown_days=5
     ) if show_entry else []
@@ -1299,6 +1331,19 @@ def render_mts_lightweight_chart(
 
     total_bars = len(candles)
     from_idx = max(0, total_bars - visible_bars)
+
+    has_supply = show_supply and (len(frgn_map) > 0 or len(orgn_map) > 0)
+    supply_html = ""
+    if has_supply:
+        supply_html = """
+      <div class="pane-title">외국인 순매수(주) <span id="v-frgn" style="font-weight:500; margin-left:6px;"></span></div>
+      <div id="frgn-chart" class="chart-box" style="height: 115px;"></div>
+
+      <div class="pane-title">기관 순매수(주) <span id="v-orgn" style="font-weight:500; margin-left:6px;"></span></div>
+      <div id="orgn-chart" class="chart-box" style="height: 115px; border-bottom: 1px solid #e5e9f0; border-radius: 0 0 8px 8px;"></div>
+        """
+
+    adx_border_style = "" if has_supply else "border-bottom: 1px solid #e5e9f0; border-radius: 0 0 8px 8px;"
 
     html = f"""
     <!DOCTYPE html>
@@ -1325,7 +1370,6 @@ def render_mts_lightweight_chart(
         #vp-canvas {{ position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }}
         #main-chart {{ position: relative; z-index: 2; width: 100%; height: 440px; }}
         .chart-box {{ width: 100%; border-left: 1px solid #e5e9f0; border-right: 1px solid #e5e9f0; }}
-        #adx-chart {{ border-bottom: 1px solid #e5e9f0; border-radius: 0 0 8px 8px; }}
         a#tv-attr-logo, [class*="attribution"] {{ display: none !important; visibility: hidden !important; }}
       </style>
     </head>
@@ -1351,7 +1395,8 @@ def render_mts_lightweight_chart(
       <div id="stoch-chart" class="chart-box" style="height: 135px;"></div>
 
       <div class="pane-title">ADX / +DI / -DI <span id="v-adx" style="font-weight:500; margin-left:6px;"></span></div>
-      <div id="adx-chart" class="chart-box" style="height: 135px;"></div>
+      <div id="adx-chart" class="chart-box" style="height: 135px; {adx_border_style}"></div>
+      {supply_html}
 
       <script>
         const candles = {json.dumps(candles)};
@@ -1363,6 +1408,7 @@ def render_mts_lightweight_chart(
         const stochMarkers = {json.dumps(stoch_markers)};
         const adxMarkers = {json.dumps(adx_markers)};
         const showVP = {'true' if show_vp else 'false'};
+        const hasSupply = {'true' if has_supply else 'false'};
 
         const ma5Data = {json.dumps(ma5_d)};
         const ma10Data = {json.dumps(ma10_d)};
@@ -1381,6 +1427,8 @@ def render_mts_lightweight_chart(
         const adxData = {json.dumps(adx_d)};
         const pdiData = {json.dumps(pdi_d)};
         const mdiData = {json.dumps(mdi_d)};
+        const frgnData = {json.dumps(frgn_d)};
+        const orgnData = {json.dumps(orgn_d)};
 
         const baseOpts = (el, showTime, transparentBg = false) => ({{
           width: el.clientWidth,
@@ -1538,7 +1586,7 @@ def render_mts_lightweight_chart(
         stochKS.createPriceLine({{ price: 20, color: 'rgba(22,163,74,0.6)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
 
         const adxEl = document.getElementById('adx-chart');
-        const adxChart = LightweightCharts.createChart(adxEl, baseOpts(adxEl, true));
+        const adxChart = LightweightCharts.createChart(adxEl, baseOpts(adxEl, !hasSupply));
         const adxS = adxChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.4, priceLineVisible: false, crosshairMarkerVisible: false }});
         adxS.setData(adxData);
         const pdiS = adxChart.addLineSeries({{ color: '#e53935', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }});
@@ -1553,6 +1601,20 @@ def render_mts_lightweight_chart(
           {{ chart: stochChart, series: stochKS, el: stochEl, data: stochKData }},
           {{ chart: adxChart, series: adxS, el: adxEl, data: adxData }},
         ];
+
+        if (hasSupply) {{
+          const frgnEl = document.getElementById('frgn-chart');
+          const frgnChart = LightweightCharts.createChart(frgnEl, baseOpts(frgnEl, false));
+          const frgnS = frgnChart.addHistogramSeries({{ priceFormat: {{ type: 'volume' }}, priceLineVisible: false, lastValueVisible: true }});
+          frgnS.setData(frgnData);
+          chartInfos.push({{ chart: frgnChart, series: frgnS, el: frgnEl, data: frgnData }});
+
+          const orgnEl = document.getElementById('orgn-chart');
+          const orgnChart = LightweightCharts.createChart(orgnEl, baseOpts(orgnEl, true));
+          const orgnS = orgnChart.addHistogramSeries({{ priceFormat: {{ type: 'volume' }}, priceLineVisible: false, lastValueVisible: true }});
+          orgnS.setData(orgnData);
+          chartInfos.push({{ chart: orgnChart, series: orgnS, el: orgnEl, data: orgnData }});
+        }}
 
         let isSyncingRange = false;
         chartInfos.forEach(({{ chart }}) => {{
@@ -1613,6 +1675,15 @@ def render_mts_lightweight_chart(
 
           const ax = byTime(adxData, tStr), pd = byTime(pdiData, tStr), md = byTime(mdiData, tStr);
           if (ax && ax.value !== undefined) document.getElementById('v-adx').innerHTML = `<span style="color:#ff8f00;">ADX ${{ax.value}}</span>` + (pd && pd.value !== undefined ? ` / <span style="color:#e53935;">+DI ${{pd.value}}</span>` : '') + (md && md.value !== undefined ? ` / <span style="color:#1e88e5;">-DI ${{md.value}}</span>` : '');
+
+          if (hasSupply) {{
+            const fr = byTime(frgnData, tStr);
+            const fEl = document.getElementById('v-frgn');
+            if (fEl) fEl.innerHTML = fr && fr.value !== undefined ? `<span class="${{fr.value >= 0 ? 'up' : 'dn'}}">${{fr.value >= 0 ? '+' : ''}}${{fmt(fr.value)}}</span>` : '-';
+            const og = byTime(orgnData, tStr);
+            const oEl = document.getElementById('v-orgn');
+            if (oEl) oEl.innerHTML = og && og.value !== undefined ? `<span class="${{og.value >= 0 ? 'up' : 'dn'}}">${{og.value >= 0 ? '+' : ''}}${{fmt(og.value)}}</span>` : '-';
+          }}
         }}
 
         let isSyncingCrosshair = false;
@@ -1655,7 +1726,7 @@ def render_mts_lightweight_chart(
     </body>
     </html>
     """
-    components.html(html, height=height + 20, scrolling=False)
+    components.html(html, height=(height if has_supply else 1120) + 20, scrolling=False)
 
 
 # --- 3초마다 실시간 체결가를 합쳐서 장중 타점을 판정하는 Fragment ---
@@ -1798,14 +1869,12 @@ with st.sidebar:
         q_lower = q.lower()
         name_series = df_krx["Name"].astype(str)
         code_series = df_krx["Code"].astype(str)
-        # 대소문자 구분 없이 종목명 또는 코드 포함 검색
         matched_df = df_krx[
             name_series.str.lower().str.contains(q_lower, na=False, regex=False)
             | code_series.str.lower().str.contains(q_lower, na=False, regex=False)
         ].copy()
 
         if not matched_df.empty:
-            # 정확히 일치하거나 시작하는 종목을 위로 정렬
             matched_df["_exact"] = (name_series.loc[matched_df.index].str.lower() == q_lower) | (code_series.loc[matched_df.index] == q)
             matched_df["_prefix"] = name_series.loc[matched_df.index].str.lower().str.startswith(q_lower)
             matched_df = matched_df.sort_values(by=["_exact", "_prefix"], ascending=[False, False]).head(8)
@@ -1901,17 +1970,14 @@ if run_unified_btn:
                     continue
 
                 df_p = add_technical_indicators(p_ohlcv, params)
-                # 1) 강화된 3대 실전 타점 확인
                 res_et = evaluate_entry_timing(df_p, vp_lookback=120, use_atr=True)
                 if not res_et:
                     continue
 
-                # 2) 100점 스코어링 확인
                 sc_res = calculate_stock_score(p_ohlcv, investor_df=None, price_info={})
                 if sc_res["total_score"] < pro_min_score:
                     continue
 
-                # 3) 당일 매수 추정 거래량 비율 확인
                 last_r = p_ohlcv.iloc[-1]
                 rng = float(last_r["High"]) - float(last_r["Low"])
                 buy_ratio = ((float(last_r["Close"]) - float(last_r["Low"])) / rng) if rng > 0 else 0.5
@@ -1919,7 +1985,6 @@ if run_unified_btn:
                 if buy_pct < 55.0:
                     continue
 
-                # 4) 과거 1년 백테스팅(승률/손익비) 검증
                 _, bt_sum, _ = run_entry_timing_backtest(
                     df_p,
                     market_name=p_mkt,
@@ -2230,6 +2295,7 @@ if target:
                 "반투명 매물대(POC)",
                 "진입타점 마커",
                 "보조지표 화살표",
+                "수급(외인·기관)",
             ],
             default=[
                 "이평선(5·10·20·60)",
@@ -2238,6 +2304,7 @@ if target:
                 "반투명 매물대(POC)",
                 "진입타점 마커",
                 "보조지표 화살표",
+                "수급(외인·기관)",
             ],
             label_visibility="collapsed",
         )
@@ -2256,13 +2323,17 @@ if target:
             )
         )
 
+        # KIS REST API 기관·외국인 일별 순매수/순매도 수급 조회
+        inv_df = fetch_kis_investor_df(code)
+
         render_mts_lightweight_chart(
             tf_df,
             market_name=market,
             index_dict=market_indices,
             visible_bars=period_bars,
             show_opts=show_opts,
-            height=1120,
+            inv_df=inv_df,
+            height=1380,
         )
 
         st.caption(
@@ -2272,6 +2343,39 @@ if target:
             f"ADX **{m['ADX']:.1f}** | "
             f"과거 반등 승률({history_years}년·5일) **{bt_stats['win_rate']:.1f}%**"
         )
+
+        # 최근 5일 수급 요약 & 15거래일 상세 표
+        st.markdown("#### 🏦 외국인 · 기관 · 개인 순매수 동향 (KIS REST API)")
+        if inv_df is not None and not inv_df.empty and "frgn_ntby_qty" in inv_df.columns:
+            show_inv = inv_df.copy().head(15)
+            for col in ["prsn_ntby_qty", "frgn_ntby_qty", "orgn_ntby_qty"]:
+                if col in show_inv.columns:
+                    show_inv[col] = pd.to_numeric(show_inv[col], errors="coerce").fillna(0).astype(int)
+
+            f5 = int(show_inv["frgn_ntby_qty"].head(5).sum()) if "frgn_ntby_qty" in show_inv.columns else 0
+            o5 = int(show_inv["orgn_ntby_qty"].head(5).sum()) if "orgn_ntby_qty" in show_inv.columns else 0
+            p5 = int(show_inv["prsn_ntby_qty"].head(5).sum()) if "prsn_ntby_qty" in show_inv.columns else 0
+
+            ic1, ic2, ic3 = st.columns(3)
+            ic1.metric("최근 5일 외국인", f"{f5:+,}주")
+            ic2.metric("최근 5일 기관", f"{o5:+,}주")
+            ic3.metric("최근 5일 개인", f"{p5:+,}주")
+
+            cols_map = {
+                "stck_bsop_date": "일자",
+                "stck_clpr": "종가",
+                "frgn_ntby_qty": "외국인 순매수(주)",
+                "orgn_ntby_qty": "기관 순매수(주)",
+                "prsn_ntby_qty": "개인 순매수(주)",
+            }
+            valid_cols = [c for c in cols_map if c in show_inv.columns]
+            st.dataframe(
+                show_inv[valid_cols].rename(columns=cols_map),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.info("KIS REST API 키가 연결되어 있지 않거나 장외 시간/조회 제한으로 수급 데이터를 불러오지 못했습니다.")
 
     with tab3:
         st.subheader("최근 DART 공시 (60일)")
