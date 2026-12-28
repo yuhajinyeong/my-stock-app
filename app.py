@@ -171,6 +171,7 @@ def start_kis_websocket(code):
 
     mgr["current_code"] = code
     mgr["error"] = None
+    my_code = code  # 현재 스레드가 담당하는 종목 기억
 
     def _run():
         try:
@@ -180,7 +181,11 @@ def start_kis_websocket(code):
             ws_url = "ws://ops.koreainvestment.com:21000"
 
             def on_open(ws):
+                if mgr["current_code"] != my_code:
+                    ws.close()
+                    return
                 mgr["connected"] = True
+                mgr["error"] = None
                 sub_msg = {
                     "header": {
                         "approval_key": mgr["approval_key"],
@@ -191,13 +196,15 @@ def start_kis_websocket(code):
                     "body": {
                         "input": {
                             "tr_id": "H0STCNT0",
-                            "tr_key": code,
+                            "tr_key": my_code,
                         }
                     },
                 }
                 ws.send(json.dumps(sub_msg))
 
             def on_message(ws, message):
+                if mgr["current_code"] != my_code:
+                    return
                 if message.startswith("{"):
                     try:
                         data = json.loads(message)
@@ -227,16 +234,20 @@ def start_kis_websocket(code):
                                 "rate": rate,
                                 "vol": acml_vol,
                                 "time": f"{tr_time[:2]}:{tr_time[2:4]}:{tr_time[4:6]}",
+                                "ts": time.time(),
                             }
                         except Exception:
                             pass
 
             def on_error(ws, error):
-                mgr["error"] = str(error)
-                mgr["connected"] = False
+                # 다른 종목으로 이미 넘어간 뒤 닫히면서 난 에러는 무시
+                if mgr["current_code"] == my_code:
+                    mgr["error"] = str(error)
+                    mgr["connected"] = False
 
             def on_close(ws, close_status_code, close_msg):
-                mgr["connected"] = False
+                if mgr["current_code"] == my_code:
+                    mgr["connected"] = False
 
             ws_app = websocket.WebSocketApp(
                 ws_url,
@@ -246,10 +257,11 @@ def start_kis_websocket(code):
                 on_close=on_close,
             )
             mgr["ws"] = ws_app
-            ws_app.run_forever()
+            ws_app.run_forever(ping_interval=30, ping_timeout=10)
         except Exception as e:
-            mgr["error"] = str(e)
-            mgr["connected"] = False
+            if mgr["current_code"] == my_code:
+                mgr["error"] = str(e)
+                mgr["connected"] = False
 
     t = threading.Thread(target=_run, daemon=True)
     mgr["thread"] = t
@@ -2185,23 +2197,31 @@ def render_live_signal_banner(code: str, ohlcv_df: pd.DataFrame, params: dict, m
         st.info(f"{prefix}현재 기준으로 실전 타점(기준봉눌림/눌림목/POC돌파/낙폭반등, 민감도:{sensitivity})이 포착되지 않았습니다.{mkt_note}")
 
 
-@st.fragment(run_every=1)
+@st.fragment(run_every=3)
 def render_live_header(code, name, market, marcap, fallback_close, fallback_diff, fallback_pct):
     mgr = get_kis_manager()
     live = mgr["live_data"].get(code)
-    if live:
+    now_ts = time.time()
+
+    # 1) WebSocket 실시간 데이터가 최근 5초 이내에 들어온 경우
+    if live and (now_ts - live.get("ts", 0) < 5):
         price, diff, rate = live["price"], live["diff"], live["rate"]
         status_badge = f"<span style='font-size:12px; background:#dcfce7; color:#15803d; padding:2px 8px; border-radius:999px; font-weight:700;'>● KIS 실시간 ({live['time']})</span>"
     else:
-        price, diff, rate = fallback_close, fallback_diff, fallback_pct
-        if not WS_AVAILABLE:
-            status_badge = "<span style='font-size:12px; background:#fee2e2; color:#b91c1c; padding:2px 8px; border-radius:999px;'>websocket-client 미설치</span>"
-        elif not (KIS_APP_KEY and KIS_APP_SECRET):
-            status_badge = "<span style='font-size:12px; background:#fef3c7; color:#b45309; padding:2px 8px; border-radius:999px;'>KIS API 키 미설정 (종가 기준)</span>"
-        elif mgr["error"]:
-            status_badge = f"<span style='font-size:12px; background:#fee2e2; color:#b91c1c; padding:2px 8px; border-radius:999px;'>WS 오류: {mgr['error'][:25]}</span>"
+        # 2) WebSocket이 끊겼거나 막힌 경우 -> KIS REST API로 현재가 백업 조회
+        p_info = fetch_kis_price_info(code) if (KIS_APP_KEY and KIS_APP_SECRET) else {}
+        if p_info and p_info.get("stck_prpr"):
+            price = int(p_info["stck_prpr"])
+            diff = int(p_info.get("prdy_vrss", 0))
+            rate = float(p_info.get("prdy_ctrt", 0.0))
+            status_badge = "<span style='font-size:12px; background:#e0f2fe; color:#0369a1; padding:2px 8px; border-radius:999px; font-weight:700;'>● KIS REST 시세</span>"
         else:
-            status_badge = "<span style='font-size:12px; background:#e0f2fe; color:#0369a1; padding:2px 8px; border-radius:999px;'>○ KIS 체결 대기중</span>"
+            price, diff, rate = fallback_close, fallback_diff, fallback_pct
+            if not (KIS_APP_KEY and KIS_APP_SECRET):
+                status_badge = "<span style='font-size:12px; background:#fef3c7; color:#b45309; padding:2px 8px; border-radius:999px;'>KIS API 키 미설정 (종가 기준)</span>"
+            else:
+                status_badge = "<span style='font-size:12px; background:#f1f5f9; color:#475569; padding:2px 8px; border-radius:999px;'>○ 종가 기준 (재연결 대기)</span>"
+
     chg_color = "#e53935" if diff > 0 else ("#1e88e5" if diff < 0 else "#424242")
     chg_sign = "▲" if diff > 0 else ("▼" if diff < 0 else "-")
     st.markdown(f"""
