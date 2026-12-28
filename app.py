@@ -589,7 +589,7 @@ def run_entry_timing_backtest(
     FEE_RATE = 0.0025
     selected_types = selected_types or ["눌림목", "POC돌파", "낙폭반등"]
     if len(df_ind) < 90:
-        return [], {}, pd.DataFrame()
+        return [], {"message": "백테스팅에 필요한 최소 일봉(90일 이상)이 부족합니다."}, pd.DataFrame()
 
     trades = []
     start_idx = max(65, len(df_ind) - lookback_days)
@@ -1099,11 +1099,12 @@ def analyze_past_rebound_patterns(df, forward_days=5, target_pct=2.0):
 
 
 def evaluate_rebound_signals(df):
-    if len(df) < 60:
-        return [], {}
+    if len(df) < 2:
+        curr = df.iloc[-1] if len(df) == 1 else pd.Series(dtype=float)
+        return [], {k: curr.get(k, np.nan) for k in ["MACD", "MACD_Signal", "ADX", "Plus_DI", "Minus_DI", "Stoch_K", "Stoch_D", "RSI", "RSI_Signal", "Drawdown_20", "Low_3", "Vol_Ratio5"]}
     curr, prev = df.iloc[-1], df.iloc[-2]
     signals = []
-    chg_today = ((curr["Close"] - prev["Close"]) / prev["Close"]) * 100
+    chg_today = ((curr["Close"] - prev["Close"]) / prev["Close"]) * 100 if prev["Close"] > 0 else 0.0
     if pd.notna(curr["MACD"]) and pd.notna(prev["MACD"]):
         if prev["MACD"] <= prev["MACD_Signal"] and curr["MACD"] > curr["MACD_Signal"]:
             signals.append("MACD 골든크로스")
@@ -1116,7 +1117,7 @@ def evaluate_rebound_signals(df):
             signals.append("스토캐스틱 저점 돌파")
         elif curr["Stoch_K"] <= 25:
             signals.append("스토캐스틱 과매도")
-    if pd.notna(curr["MA5"]) and prev["Close"] < prev["MA5"] and curr["Close"] >= curr["MA5"]:
+    if pd.notna(curr["MA5"]) and pd.notna(prev["MA5"]) and prev["Close"] < prev["MA5"] and curr["Close"] >= curr["MA5"]:
         signals.append("5일선 회복")
     if pd.notna(curr["Drawdown_20"]) and (-35.0 <= curr["Drawdown_20"] <= -10.0) and curr["Is_Bullish"] and (0.5 <= chg_today <= 7.0):
         signals.append(f"낙폭과대 양봉({curr['Drawdown_20']:.1f}%)")
@@ -1180,7 +1181,7 @@ def collect_entry_markers(
 # --- 보조지표 화살표 마커 생성 ---
 def collect_indicator_markers(df: pd.DataFrame):
     rsi_m, macd_m, stoch_m, adx_m = [], [], [], []
-    if df is None or len(df) < 30:
+    if df is None or len(df) < 10:
         return rsi_m, macd_m, stoch_m, adx_m
 
     start_idx = max(1, len(df) - 250)
@@ -1340,7 +1341,6 @@ def render_mts_lightweight_chart(
     total_bars = len(candles)
     from_idx = max(0, total_bars - visible_bars)
 
-    # 활성화된 보조지표 순서대로 X축(날짜) 표시 위치와 전체 높이 자동 계산
     active_panes = []
     if show_rsi:
         active_panes.append("rsi")
@@ -1503,7 +1503,7 @@ def render_mts_lightweight_chart(
             horzLine: {{ visible: true, labelVisible: true }},
           }},
           rightPriceScale: {{ borderColor: '#e2e8f0', minimumWidth: 72 }},
-          timeScale: {{ borderColor: '#e2e8f0', visible: showTime, timeVisible: false, rightOffset: 3 }},
+          timeScale: {{ borderColor: '#e2e8f0', visible: showTime, timeVisible: false, rightOffset: 6 }},
           handleScroll: {{ mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false }},
           handleScale: {{ axisPressedMouseMove: true, mouseWheel: true, pinch: true }},
         }});
@@ -1693,7 +1693,7 @@ def render_mts_lightweight_chart(
         }});
 
         if (candles.length > 0) {{
-          mainChart.timeScale().setVisibleLogicalRange({{ from: {from_idx}, to: {total_bars - 1} + 2 }});
+          mainChart.timeScale().setVisibleLogicalRange({{ from: {from_idx}, to: {total_bars - 1} + 3 }});
         }}
         setTimeout(drawVolumeProfile, 120);
 
@@ -1838,6 +1838,58 @@ def render_mts_lightweight_chart(
     </html>
     """
     components.html(html, height=total_height + 20, scrolling=False)
+
+
+# --- 3초마다 실시간 주가 + 보조지표를 재계산해 렌더링하는 Fragment ---
+@st.fragment(run_every=3)
+def render_live_chart_section(
+    code: str,
+    ohlcv_df: pd.DataFrame,
+    params: dict,
+    market: str,
+    index_dict: dict,
+    timeframe: str,
+    period_bars: int,
+    show_opts: list,
+    inv_df: pd.DataFrame,
+    history_years: int,
+    rsi_period: int,
+    rsi_sig: int,
+    stoch_k: int,
+    stoch_smooth_k: int,
+    stoch_d: int,
+):
+    # 실시간 체결가를 오늘 캔들에 반영 -> 보조지표 실시간 재계산
+    df_live, live_time = apply_live_price_to_df(ohlcv_df, code)
+    tf_ohlcv = resample_ohlcv(df_live, timeframe)
+    tf_df = add_technical_indicators(tf_ohlcv, params)
+    _, m_live = evaluate_rebound_signals(tf_df)
+    _, bt_stats = analyze_past_rebound_patterns(tf_df, forward_days=5, target_pct=2.0)
+
+    if live_time:
+        st.caption(f"🟢 **실시간 연동 중 ({live_time} 체결 기준)** — 주가와 보조지표가 실시간으로 갱신됩니다.")
+
+    render_mts_lightweight_chart(
+        tf_df,
+        market_name=market,
+        index_dict=index_dict,
+        visible_bars=period_bars,
+        show_opts=show_opts,
+        inv_df=inv_df,
+    )
+
+    rsi_v = f"{m_live['RSI']:.1f}" if pd.notna(m_live.get("RSI")) else "-"
+    sk_v = f"{m_live['Stoch_K']:.1f}" if pd.notna(m_live.get("Stoch_K")) else "-"
+    sd_v = f"{m_live['Stoch_D']:.1f}" if pd.notna(m_live.get("Stoch_D")) else "-"
+    adx_v = f"{m_live['ADX']:.1f}" if pd.notna(m_live.get("ADX")) else "-"
+
+    st.caption(
+        f"📌 **현재 보조지표 요약 (실시간 반영):** "
+        f"RSI({rsi_period}/{rsi_sig}) **{rsi_v}** | "
+        f"스토캐({stoch_k},{stoch_smooth_k},{stoch_d}) %K **{sk_v}** / %D **{sd_v}** | "
+        f"ADX **{adx_v}** | "
+        f"과거 반등 승률({history_years}년·5일) **{bt_stats['win_rate']:.1f}%**"
+    )
 
 
 # --- 3초마다 실시간 체결가를 합쳐서 장중 타점을 판정하는 Fragment ---
@@ -2353,26 +2405,29 @@ if target:
     start_kis_websocket(code)
     start_day = (datetime.now() - timedelta(days=365 * history_years)).strftime("%Y-%m-%d")
     ohlcv = fdr.DataReader(code, start_day)
-    if ohlcv.empty or len(ohlcv) < 60:
+    if ohlcv.empty or len(ohlcv) < 5:
         st.warning("충분한 시세 데이터를 불러오지 못했습니다.")
         st.stop()
 
     df_daily_ind = add_technical_indicators(ohlcv, params)
-    df_daily_ind, bt_stats = analyze_past_rebound_patterns(df_daily_ind, forward_days=5, target_pct=2.0)
     _, m = evaluate_rebound_signals(df_daily_ind)
 
-    last_close, prev_close = int(df_daily_ind["Close"].iloc[-1]), int(df_daily_ind["Close"].iloc[-2])
+    last_close = int(df_daily_ind["Close"].iloc[-1])
+    prev_close = int(df_daily_ind["Close"].iloc[-2]) if len(df_daily_ind) >= 2 else last_close
     chg_val = last_close - prev_close
-    chg_pct = (chg_val / prev_close) * 100
+    chg_pct = (chg_val / prev_close) * 100 if prev_close > 0 else 0.0
     low3_stop = round_to_krx_tick(float(m["Low_3"])) if pd.notna(m["Low_3"]) else round_to_krx_tick(last_close * 0.96)
 
     render_live_header(code, name, market, marcap, last_close, chg_val, chg_pct)
 
+    dd_txt = f"{m['Drawdown_20']:.1f}%" if pd.notna(m.get("Drawdown_20")) else "-"
+    vr_txt = f"{m['Vol_Ratio5']:.2f}배" if pd.notna(m.get("Vol_Ratio5")) else "-"
+
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("20일 낙폭", f"{m['Drawdown_20']:.1f}%")
+    col1.metric("20일 낙폭", dd_txt)
     col2.metric("손절가(3일저점)", f"{low3_stop:,}원")
     col3.metric("목표가(+8%)", f"{round_to_krx_tick(last_close * 1.08):,}원")
-    col4.metric("수급배수(5일)", f"{m['Vol_Ratio5']:.2f}배")
+    col4.metric("수급배수(5일)", vr_txt)
 
     render_live_signal_banner(code, ohlcv, params, market, market_indices)
 
@@ -2417,37 +2472,36 @@ if target:
             label_visibility="collapsed",
         )
 
-        tf_ohlcv = resample_ohlcv(ohlcv, timeframe)
-        tf_df = add_technical_indicators(tf_ohlcv, params) if len(tf_ohlcv) >= 30 else df_daily_ind.copy()
-
-        total_len = len(tf_df)
+        tf_len = len(resample_ohlcv(ohlcv, timeframe))
         period_bars = (
-            {"1개월": 22, "3개월": 65, "6개월": 125, "1년": 250, "전체": total_len}[period_label]
+            {"1개월": 22, "3개월": 65, "6개월": 125, "1년": 250, "전체": max(1, tf_len)}[period_label]
             if timeframe == "일"
             else (
-                {"1개월": 5, "3개월": 13, "6개월": 26, "1년": 52, "전체": total_len}[period_label]
+                {"1개월": 5, "3개월": 13, "6개월": 26, "1년": 52, "전체": max(1, tf_len)}[period_label]
                 if timeframe == "주"
-                else {"1개월": 3, "3개월": 6, "6개월": 12, "1년": 24, "전체": total_len}[period_label]
+                else {"1개월": 3, "3개월": 6, "6개월": 12, "1년": 24, "전체": max(1, tf_len)}[period_label]
             )
         )
 
         inv_df = fetch_kis_investor_df(code)
 
-        render_mts_lightweight_chart(
-            tf_df,
-            market_name=market,
+        # 3초마다 실시간 주가 + 보조지표가 함께 갱신됨
+        render_live_chart_section(
+            code=code,
+            ohlcv_df=ohlcv,
+            params=params,
+            market=market,
             index_dict=market_indices,
-            visible_bars=period_bars,
+            timeframe=timeframe,
+            period_bars=period_bars,
             show_opts=show_opts,
             inv_df=inv_df,
-        )
-
-        st.caption(
-            f"📌 **현재 보조지표 요약:** "
-            f"RSI({rsi_period}/{rsi_sig}) **{m['RSI']:.1f}** | "
-            f"스토캐({stoch_k},{stoch_smooth_k},{stoch_d}) %K **{m['Stoch_K']:.1f}** / %D **{m['Stoch_D']:.1f}** | "
-            f"ADX **{m['ADX']:.1f}** | "
-            f"과거 반등 승률({history_years}년·5일) **{bt_stats['win_rate']:.1f}%**"
+            history_years=history_years,
+            rsi_period=rsi_period,
+            rsi_sig=rsi_sig,
+            stoch_k=stoch_k,
+            stoch_smooth_k=stoch_smooth_k,
+            stoch_d=stoch_d,
         )
 
         st.markdown("#### 🏦 외국인 · 기관 · 개인 순매수 동향 (KIS REST API)")
