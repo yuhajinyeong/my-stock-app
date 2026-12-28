@@ -2097,8 +2097,7 @@ def render_mts_lightweight_chart(
     components.html(html, height=total_height + 20, scrolling=False)
 
 
-# --- 3초마다 실시간 주가 + 보조지표를 재계산해 렌더링하는 Fragment ---
-@st.fragment(run_every=3)
+# --- 차트 렌더링 함수 (자동 새로고침 제거로 드래그/확대 위치 유지) ---
 def render_live_chart_section(
     code: str,
     ohlcv_df: pd.DataFrame,
@@ -2124,7 +2123,7 @@ def render_live_chart_section(
     _, bt_stats = analyze_past_rebound_patterns(tf_df, forward_days=5, target_pct=2.0)
 
     if live_time:
-        st.caption(f"🟢 **실시간 연동 중 ({live_time} 체결 기준)** — 주가와 보조지표가 실시간으로 갱신됩니다.")
+        st.caption(f"🟢 **차트 스냅샷 ({live_time} 체결 기준)** — 스크롤/확대 위치 유지를 위해 차트는 자동 새로고침되지 않습니다.")
 
     render_mts_lightweight_chart(
         tf_df,
@@ -2143,7 +2142,7 @@ def render_live_chart_section(
     hy_txt = "상장 전체" if history_years == 0 else f"{history_years}년"
 
     st.caption(
-        f"📌 **현재 보조지표 요약 (실시간 반영):** "
+        f"📌 **현재 보조지표 요약:** "
         f"RSI({rsi_period}/{rsi_sig}) **{rsi_v}** | "
         f"스토캐({stoch_k},{stoch_smooth_k},{stoch_d}) %K **{sk_v}** / %D **{sd_v}** | "
         f"ADX **{adx_v}** | "
@@ -2788,7 +2787,7 @@ if target:
     ])
 
     with tab1:
-        ctrl1, ctrl2 = st.columns([1.0, 2.2])
+        ctrl1, ctrl2, ctrl3 = st.columns([0.9, 1.8, 0.9])
         with ctrl1:
             timeframe = st.radio("봉 주기", ["일", "주", "월"], horizontal=True, label_visibility="collapsed")
         with ctrl2:
@@ -2799,6 +2798,9 @@ if target:
                 horizontal=True,
                 label_visibility="collapsed",
             )
+        with ctrl3:
+            if st.button("🔄 차트 최신가 반영", use_container_width=True):
+                st.rerun()
 
         all_chart_opts = [
             "이평선(5·10·20·60)",
