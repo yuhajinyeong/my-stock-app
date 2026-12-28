@@ -2405,8 +2405,14 @@ if target:
     start_kis_websocket(code)
     start_day = (datetime.now() - timedelta(days=365 * history_years)).strftime("%Y-%m-%d")
     ohlcv = fdr.DataReader(code, start_day)
-    if ohlcv.empty or len(ohlcv) < 5:
-        st.warning("충분한 시세 데이터를 불러오지 못했습니다.")
+    try:
+        ohlcv = fdr.DataReader(code, start_day)
+    except Exception as e:
+        st.error(f"시세 데이터 조회 오류 ({name} / {code}): {e}")
+        st.stop()
+
+    if ohlcv is None or ohlcv.empty:
+        st.warning(f"'{name} ({code})'의 시세 데이터가 0건으로 반환되었습니다. (조회 시작일: {start_day})")
         st.stop()
 
     df_daily_ind = add_technical_indicators(ohlcv, params)
