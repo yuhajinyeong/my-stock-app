@@ -24,7 +24,7 @@ except ImportError:
 
 # 1. 페이지 기본 설정 (모바일을 위해 사이드바 기본 접힘)
 st.set_page_config(
-    page_title="한국 주식 통합 분석기 (모바일 MTS + 고승률 타점)",
+    page_title="한국 주식 통합 분석기 (모바일 MTS + 2~3일 스윙 기준봉)",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -608,6 +608,207 @@ def evaluate_entry_timing(
     }
 
 
+# --- [2~3일 스윙 전용] 기준봉 눌림목 평가 함수 ---
+def evaluate_base_candle_pullback(
+    df: pd.DataFrame,
+    sensitivity: str = "보통",
+) -> dict | None:
+    if df is None or len(df) < 30:
+        return None
+
+    cfg = {
+        "느슨함": {"min_chg": 8.0, "vol_mult": 1.8, "dry_ratio": 0.45, "lookback": 8},
+        "보통": {"min_chg": 10.0, "vol_mult": 2.0, "dry_ratio": 0.35, "lookback": 7},
+        "엄격": {"min_chg": 13.0, "vol_mult": 2.5, "dry_ratio": 0.28, "lookback": 5},
+    }.get(sensitivity, {"min_chg": 10.0, "vol_mult": 2.0, "dry_ratio": 0.35, "lookback": 7})
+
+    curr = df.iloc[-1]
+    close = float(curr["Close"])
+    open_p = float(curr["Open"])
+    curr_vol = float(curr["Volume"])
+    ma5 = float(curr["MA5"]) if pd.notna(curr["MA5"]) else close
+    ma10 = float(curr["MA10"]) if pd.notna(curr["MA10"]) else close
+
+    # 1) 최근 N거래일 이내 기준봉 찾기 (당일 제외, 최소 1일 이상 눌린 상태)
+    base_idx = None
+    max_lookback = min(cfg["lookback"], len(df) - 22)
+    for k in range(2, max_lookback + 2):
+        cand = df.iloc[-k]
+        prev_c = float(df["Close"].iloc[-k - 1])
+        c_open = float(cand["Open"])
+        c_close = float(cand["Close"])
+        c_vol = float(cand["Volume"])
+        if prev_c <= 0 or c_close <= c_open:
+            continue
+        chg_pct = ((c_close - prev_c) / prev_c) * 100.0
+        vol_ma20 = float(df["Volume"].iloc[-k - 20 : -k].mean())
+        if vol_ma20 > 0 and chg_pct >= cfg["min_chg"] and (c_vol / vol_ma20) >= cfg["vol_mult"]:
+            base_idx = -k
+            break
+
+    if base_idx is None:
+        return None
+
+    base = df.iloc[base_idx]
+    base_open = float(base["Open"])
+    base_high = float(base["High"])
+    base_vol = float(base["Volume"])
+    base_mid = (base_open + base_high) / 2.0
+    base_upper_third = base_high - (base_high - base_open) * 0.33
+    base_date_str = df.index[base_idx].strftime("%m/%d")
+    days_since = abs(base_idx) - 1
+
+    # 2) 손절선(기준봉 시가) 훼손 여부 체크
+    if close < base_open:
+        return None
+
+    # 3) 거래량 마름 확인 (하락·횡보 중 거래량이 터지면 가짜 눌림목으로 제외)
+    vol_dry_ratio = (curr_vol / base_vol) if base_vol > 0 else 1.0
+    if vol_dry_ratio > cfg["dry_ratio"]:
+        return None
+
+    # 4) 1차(상단·5일선) / 2차(중심값·10일선) 타점 판정
+    near_1st = (close >= base_mid and close <= base_upper_third * 1.02) or (abs(close - ma5) / ma5 <= 0.025)
+    near_2nd = (base_open * 1.01 <= close <= base_mid * 1.02) or (abs(close - ma10) / ma10 <= 0.025)
+
+    # 당일 장대음봉으로 밀리는 중이면 관망
+    day_chg = ((close - open_p) / open_p) * 100 if open_p > 0 else 0.0
+    if day_chg <= -3.5:
+        return None
+
+    if near_2nd:
+        zone = "2차(중심값/10일선)"
+    elif near_1st:
+        zone = "1차(상단/5일선)"
+    else:
+        return None
+
+    stop_loss = round_to_krx_tick(base_open * 0.99)
+    target_price = round_to_krx_tick(max(base_high, close * 1.06))
+    risk = max(1.0, close - stop_loss)
+    reward = max(0.0, target_price - close)
+    rr_ratio = round(reward / risk, 2)
+    risk_pct = round((risk / close) * 100, 1)
+
+    return {
+        "tag": "기준봉눌림",
+        "zone": zone,
+        "base_date": base_date_str,
+        "days_since": days_since,
+        "base_open": round_to_krx_tick(base_open),
+        "base_mid": round_to_krx_tick(base_mid),
+        "base_high": round_to_krx_tick(base_high),
+        "vol_dry_pct": round(vol_dry_ratio * 100, 1),
+        "stop_loss": stop_loss,
+        "risk_pct": risk_pct,
+        "target_price": target_price,
+        "rr_ratio": rr_ratio,
+        "reasons": f"기준봉({base_date_str}, +{days_since}일) {zone} 지지 · 거래량 {vol_dry_ratio * 100:.0f}%로 감소",
+    }
+
+
+# --- [2~3일 스윙 전용] 기준봉 눌림목 백테스팅 함수 ---
+def run_base_candle_backtest(
+    df_ind: pd.DataFrame,
+    market_name: str,
+    index_dict: dict,
+    lookback_days: int = 250,
+    hold_days: int = 3,
+    use_market_filter: bool = True,
+    cooldown_days: int = 3,
+    sensitivity: str = "보통",
+):
+    FEE_RATE = 0.0025
+    if len(df_ind) < 40:
+        return [], {"message": "백테스팅에 필요한 최소 일봉(40일 이상)이 부족합니다."}
+
+    trades = []
+    start_idx = max(30, len(df_ind) - lookback_days)
+    end_idx = len(df_ind) - hold_days - 1
+    last_entry_idx = -999
+
+    for i in range(start_idx, end_idx):
+        if i - last_entry_idx < cooldown_days:
+            continue
+        if use_market_filter and not is_market_bullish(market_name, index_dict, ref_date=df_ind.index[i]):
+            continue
+
+        sub_df = df_ind.iloc[: i + 1]
+        res = evaluate_base_candle_pullback(sub_df, sensitivity=sensitivity)
+        if not res:
+            continue
+
+        entry_idx = i + 1
+        entry_date = df_ind.index[entry_idx].strftime("%Y-%m-%d")
+        entry_price = float(df_ind["Open"].iloc[entry_idx])
+        if entry_price <= 0:
+            continue
+
+        stop_loss = res["stop_loss"]
+        target_price = res["target_price"]
+        if entry_price <= stop_loss:
+            continue
+        if entry_price >= target_price:
+            target_price = round_to_krx_tick(entry_price * 1.05)
+
+        exit_price = float(df_ind["Close"].iloc[entry_idx + hold_days])
+        exit_date = df_ind.index[entry_idx + hold_days].strftime("%Y-%m-%d")
+        exit_reason = f"만기({hold_days}일)"
+
+        for j in range(entry_idx, entry_idx + hold_days + 1):
+            day_low = float(df_ind["Low"].iloc[j])
+            day_high = float(df_ind["High"].iloc[j])
+
+            if day_low <= stop_loss:
+                exit_price = stop_loss
+                exit_date = df_ind.index[j].strftime("%Y-%m-%d")
+                exit_reason = "손절(기준봉시가)"
+                break
+
+            if day_high >= target_price:
+                exit_price = target_price
+                exit_date = df_ind.index[j].strftime("%Y-%m-%d")
+                exit_reason = "익절(전고점/목표가)"
+                break
+
+        net_return = (exit_price - entry_price) / entry_price - FEE_RATE
+        trades.append({
+            "진입일": entry_date,
+            "기준봉일자": res["base_date"],
+            "타점구간": res["zone"],
+            "거래량비율(%)": res["vol_dry_pct"],
+            "진입가": int(round(entry_price)),
+            "손절가": stop_loss,
+            "목표가": target_price,
+            "청산일": exit_date,
+            "청산가": int(round(exit_price)),
+            "청산사유": exit_reason,
+            "수익률(%)": round(net_return * 100, 2),
+        })
+        last_entry_idx = entry_idx
+
+    if not trades:
+        return [], {"message": f"최근 {lookback_days}거래일 내 조건(민감도:{sensitivity})에 포착된 기준봉 눌림목 매매가 없습니다."}
+
+    tdf = pd.DataFrame(trades)
+    wins = tdf[tdf["수익률(%)"] > 0]
+    losses = tdf[tdf["수익률(%)"] <= 0]
+    win_rate = (len(wins) / len(tdf)) * 100
+    avg_ret = tdf["수익률(%)"].mean()
+    profit_factor = abs(wins["수익률(%)"].sum() / losses["수익률(%)"].sum()) if len(losses) > 0 and losses["수익률(%)"].sum() != 0 else np.inf
+    equity = (1 + tdf["수익률(%)"] / 100).cumprod()
+    mdd = ((equity - equity.cummax()) / equity.cummax()).min() * 100
+
+    summary = {
+        "total_trades": len(tdf),
+        "win_rate": round(win_rate, 1),
+        "avg_ret": round(avg_ret, 2),
+        "profit_factor": round(profit_factor, 2) if np.isfinite(profit_factor) else 99.9,
+        "mdd": round(mdd, 2),
+    }
+    return trades, summary
+
+
 def run_entry_timing_backtest(
     df_ind: pd.DataFrame,
     market_name: str,
@@ -1064,7 +1265,6 @@ def add_technical_indicators(df, params):
     df["HMA"] = calc_hma(close, params["hma_period"])
     df["HMA_Up"] = df["HMA"] >= df["HMA"].shift(1)
 
-    # Wilder 방식 RSI (신한 MTS 등 증권사 표준)
     delta = close.diff()
     gain = delta.where(delta > 0, 0).ewm(alpha=1 / params["rsi_period"], adjust=False).mean()
     loss = (-delta.where(delta < 0, 0)).ewm(alpha=1 / params["rsi_period"], adjust=False).mean()
@@ -1168,7 +1368,7 @@ def evaluate_rebound_signals(df):
     return signals, {"MACD": curr["MACD"], "MACD_Signal": curr["MACD_Signal"], "ADX": curr["ADX"], "Plus_DI": curr["Plus_DI"], "Minus_DI": curr["Minus_DI"], "Stoch_K": curr["Stoch_K"], "Stoch_D": curr["Stoch_D"], "RSI": curr["RSI"], "RSI_Signal": curr["RSI_Signal"], "Drawdown_20": curr["Drawdown_20"], "Low_3": curr["Low_3"], "Vol_Ratio5": curr["Vol_Ratio5"]}
 
 
-# --- 진입타점 마커 생성 (전체 과거 구간 표시 + 민감도 연동) ---
+# --- 진입타점 마커 생성 (기준봉눌림 주황색 마커 포함) ---
 def collect_entry_markers(
     df: pd.DataFrame,
     market_name: str = "KOSPI",
@@ -1189,7 +1389,7 @@ def collect_entry_markers(
     }
 
     last_idx = -999
-    start_idx = 65  # 65일차부터 끝까지 모든 과거 타점 표시
+    start_idx = 65
     for i in range(start_idx, len(df)):
         if i - last_idx < cooldown_days:
             continue
@@ -1197,6 +1397,19 @@ def collect_entry_markers(
             if not is_market_bullish(market_name, index_dict, ref_date=df.index[i]):
                 continue
         sub_df = df.iloc[: i + 1]
+        bc_res = evaluate_base_candle_pullback(sub_df, sensitivity=sensitivity)
+        if bc_res:
+            markers.append({
+                "time": df.index[i].strftime("%Y-%m-%d"),
+                "position": "belowBar",
+                "color": "#f59e0b",
+                "shape": "arrowUp",
+                "size": 1,
+                "text": "기준봉눌림",
+            })
+            last_idx = i
+            continue
+
         res = evaluate_entry_timing(sub_df, vp_lookback=vp_lookback, use_atr=True, sensitivity=sensitivity)
         if not res:
             continue
@@ -1944,6 +2157,7 @@ def render_live_chart_section(
 def render_live_signal_banner(code: str, ohlcv_df: pd.DataFrame, params: dict, market: str, index_dict: dict, sensitivity: str = "보통"):
     df_live, live_time = apply_live_price_to_df(ohlcv_df, code)
     df_ind = add_technical_indicators(df_live, params)
+    bc_live = evaluate_base_candle_pullback(df_ind, sensitivity=sensitivity)
     et_live = evaluate_entry_timing(df_ind, vp_lookback=120, use_atr=True, sensitivity=sensitivity)
     sigs, _ = evaluate_rebound_signals(df_ind)
     mkt_ok = is_market_bullish(market, index_dict)
@@ -1951,16 +2165,23 @@ def render_live_signal_banner(code: str, ohlcv_df: pd.DataFrame, params: dict, m
     prefix = f"🟢 **[장중 실시간 {live_time} 기준]** " if live_time else "📅 **[종가 확정 기준]** "
     mkt_note = "" if mkt_ok else " *(주의: 현재 지수 20일선 하회 조정장)*"
 
+    if bc_live:
+        st.success(
+            f"{prefix}🔥 **[2~3일 스윙] {bc_live['tag']} 포착!** {bc_live['reasons']} "
+            f"| 손절가(기준봉시가) {bc_live['stop_loss']:,}원 (-{bc_live['risk_pct']}%) "
+            f"| 1차목표가(전고점) {bc_live['target_price']:,}원 (손익비 1:{bc_live['rr_ratio']}){mkt_note}"
+        )
+
     if et_live:
         st.success(
             f"{prefix}🎯 **실전 타점 포착 [{et_live['tags']} | 민감도:{sensitivity}]:** {et_live['reasons']} "
             f"| 손절가(ATR) {et_live['stop_loss']:,}원 (-{et_live['risk_pct']}%) "
             f"| 1차목표가 {et_live['target_price']:,}원 (손익비 1:{et_live['rr_ratio']}){mkt_note}"
         )
-    elif sigs:
+    elif (not bc_live) and sigs:
         st.info(f"{prefix}ℹ️ **보조 매수신호 ({len(sigs)}개):** " + " | ".join(sigs) + mkt_note)
-    else:
-        st.info(f"{prefix}현재 기준으로 3대 실전 타점(눌림목/POC돌파/낙폭반등, 민감도:{sensitivity})이 포착되지 않았습니다.{mkt_note}")
+    elif not bc_live:
+        st.info(f"{prefix}현재 기준으로 실전 타점(기준봉눌림/눌림목/POC돌파/낙폭반등, 민감도:{sensitivity})이 포착되지 않았습니다.{mkt_note}")
 
 
 @st.fragment(run_every=1)
@@ -2004,6 +2225,7 @@ with st.sidebar:
     scan_mode = st.radio(
         "검색 전략 선택",
         [
+            "🔥 2~3일 스윙 기준봉 눌림목",
             "🏆 최종 매수 가능 종목 (자동 검증)",
             "🎯 고승률 실전 타점 스캐너",
             "🔥 100점 스코어링 스캐너 (수급+추세+모멘텀)",
@@ -2013,7 +2235,13 @@ with st.sidebar:
         ],
     )
 
-    if scan_mode == "🏆 최종 매수 가능 종목 (자동 검증)":
+    if scan_mode == "🔥 2~3일 스윙 기준봉 눌림목":
+        bc_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 150, 80, step=10, key="bc_scan_cnt")
+        bc_min_amt_eok = st.number_input("최소 거래대금 (억 원)", min_value=0, max_value=5000, value=300, step=50, key="bc_min_amt")
+        bc_use_mkt = st.checkbox("지수 20일선 상승장 필터 적용", value=True, key="bc_use_mkt")
+        run_unified_btn = st.button("기준봉 눌림목 스캔 시작", type="primary", use_container_width=True)
+
+    elif scan_mode == "🏆 최종 매수 가능 종목 (자동 검증)":
         pro_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 100, 40, step=10, key="pro_scan_cnt")
         pro_min_score = st.slider("최소 100점 스코어", 30, 80, 50, step=5, key="pro_min_sc")
         pro_min_win = st.slider("최소 백테스트 승률(%)", 30, 80, 50, step=5, key="pro_min_win")
@@ -2123,7 +2351,7 @@ with st.sidebar:
     entry_sensitivity = st.radio(
         "🎯 진입타점 민감도 (차트·스캐너·백테스트 공통)",
         ["느슨함", "보통", "엄격"],
-        index=1,  # 기본값: 보통
+        index=1,
         horizontal=True,
         key="entry_sensitivity",
     )
@@ -2166,7 +2394,57 @@ if run_unified_btn:
     found = []
     chg_col = "ChangesRatio" if "ChangesRatio" in df_krx.columns else ("ChagesRatio" if "ChagesRatio" in df_krx.columns else None)
 
-    if scan_mode == "🏆 최종 매수 가능 종목 (자동 검증)":
+    if scan_mode == "🔥 2~3일 스윙 기준봉 눌림목":
+        base_df = df_krx.copy()
+        if "Amount" in base_df.columns:
+            base_df = base_df[base_df["Amount"] >= bc_min_amt_eok * 1_0000_0000]
+        base_df = base_df[~base_df["Name"].str.contains("스팩|ETN|ETF|리츠", na=False)]
+        candidates = base_df.sort_values(by="Amount", ascending=False).head(bc_scan_count)
+
+        start_bc_day = (datetime.now() - timedelta(days=120)).strftime("%Y-%m-%d")
+        prog = st.progress(0, text="2~3일 스윙 기준봉 눌림목 스캔 중...")
+        total = len(candidates)
+
+        for idx, (_, row) in enumerate(candidates.iterrows()):
+            b_code, b_name = row["Code"], row["Name"]
+            b_mkt = row["Market"] if "Market" in row else "KOSPI"
+            chg_val = round(float(row[chg_col]), 2) if chg_col and pd.notna(row[chg_col]) else 0.0
+
+            if bc_use_mkt and not is_market_bullish(b_mkt, market_indices):
+                prog.progress((idx + 1) / max(1, total), text=f"지수필터 제외: {b_name}")
+                continue
+
+            try:
+                b_ohlcv = fdr.DataReader(b_code, start_bc_day)
+                if not b_ohlcv.empty and len(b_ohlcv) >= 35:
+                    df_b = add_technical_indicators(b_ohlcv, params)
+                    b_res = evaluate_base_candle_pullback(df_b, sensitivity=entry_sensitivity)
+                    if b_res:
+                        found.append({
+                            "종목명": b_name,
+                            "시장": b_mkt,
+                            "코드": b_code,
+                            "타점구간": b_res["zone"],
+                            "기준봉일자": b_res["base_date"],
+                            "경과일": f"+{b_res['days_since']}일",
+                            "거래량비율(%)": b_res["vol_dry_pct"],
+                            "현재가": int(b_ohlcv["Close"].iloc[-1]),
+                            "등락률(%)": chg_val,
+                            "손절가(기준봉시가)": b_res["stop_loss"],
+                            "1차목표가(전고점)": b_res["target_price"],
+                            "손익비": b_res["rr_ratio"],
+                        })
+            except Exception:
+                pass
+            prog.progress((idx + 1) / max(1, total), text=f"기준봉 눌림 스캔 ({idx + 1}/{total}): {b_name}")
+        prog.empty()
+        st.session_state["unified_mode_label"] = f"🔥 2~3일 스윙 기준봉 눌림목 ({entry_sensitivity})"
+        st.session_state["unified_results"] = (
+            pd.DataFrame(found).sort_values(by=["거래량비율(%)", "손익비"], ascending=[True, False]).reset_index(drop=True)
+            if found else pd.DataFrame()
+        )
+
+    elif scan_mode == "🏆 최종 매수 가능 종목 (자동 검증)":
         base_df = df_krx.copy()
         if "Amount" in base_df.columns:
             base_df = base_df[base_df["Amount"] >= 100 * 1_0000_0000]
@@ -2465,7 +2743,7 @@ if target:
     start_day_label = "상장 전체"
     try:
         if history_years == 0:
-            ohlcv = fdr.DataReader(code)  # 상장일부터 전체 조회
+            ohlcv = fdr.DataReader(code)
         else:
             start_day = (datetime.now() - timedelta(days=365 * history_years)).strftime("%Y-%m-%d")
             start_day_label = start_day
@@ -2500,12 +2778,13 @@ if target:
 
     render_live_signal_banner(code, ohlcv, params, market, market_indices, sensitivity=entry_sensitivity)
 
-    tab1, tab3, tab4, tab5, tab6 = st.tabs([
+    tab1, tab3, tab4, tab5, tab6, tab7 = st.tabs([
         "📉 1. MTS 통합 차트",
         "📊 2. 기본적 분석 (DART)",
         "🧠 3. 심리적 분석 (뉴스)",
         "🧪 4. 100점 백테스팅",
         "🎯 5. 3대 타점 백테스팅",
+        "🔥 6. 기준봉 눌림 백테스팅",
     ])
 
     with tab1:
@@ -2724,3 +3003,35 @@ if target:
 
             st.markdown("#### 📋 상세 매매 내역")
             st.dataframe(pd.DataFrame(et_trades), use_container_width=True, hide_index=True)
+
+    with tab7:
+        st.subheader(f"🔥 {name} ({code}) — 2~3일 스윙 기준봉 눌림목 백테스팅 (민감도: {entry_sensitivity})")
+        st.caption("※ 기준봉 이후 거래량이 줄어든 1차/2차 눌림 타점에 t+1일 시가 진입, 기준봉 시가 이탈 시 손절, 전고점(또는 +6%) 도달 시 익절하는 테스트입니다.")
+
+        bc_c1, bc_c2, bc_c3 = st.columns(3)
+        with bc_c1:
+            bc_bt_lookback = st.selectbox("테스트 기간", [125, 250, 500], index=1, format_func=lambda x: f"최근 {x}거래일", key="bc_bt_lb")
+        with bc_c2:
+            bc_bt_hold = st.selectbox("최대 보유일", [2, 3, 5], index=1, format_func=lambda x: f"{x}거래일", key="bc_bt_hold")
+        with bc_c3:
+            bc_bt_mkt = st.checkbox("지수 20일선 상승장 필터", value=True, key="bc_bt_mkt")
+
+        bc_trades, bc_sum = run_base_candle_backtest(
+            df_daily_ind,
+            market_name=market,
+            index_dict=market_indices,
+            lookback_days=bc_bt_lookback,
+            hold_days=bc_bt_hold,
+            use_market_filter=bc_bt_mkt,
+            sensitivity=entry_sensitivity,
+        )
+        if "message" in bc_sum:
+            st.info(bc_sum["message"])
+        else:
+            bk1, bk2, bk3, bk4, bk5 = st.columns(5)
+            bk1.metric("총 매매 횟수", f"{bc_sum['total_trades']}회")
+            bk2.metric("승률", f"{bc_sum['win_rate']}%")
+            bk3.metric("평균 수익률", f"{bc_sum['avg_ret']:+.2f}%")
+            bk4.metric("손익비(PF)", f"{bc_sum['profit_factor']}")
+            bk5.metric("누적 MDD", f"{bc_sum['mdd']}%")
+            st.dataframe(pd.DataFrame(bc_trades), use_container_width=True, hide_index=True)
