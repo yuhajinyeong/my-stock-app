@@ -33,17 +33,28 @@ st.set_page_config(
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
-DART_KEY = os.getenv("DART_API_KEY")
+
+def get_dart_key():
+    k = os.getenv("DART_API_KEY")
+    try:
+        if not k and "DART_API_KEY" in st.secrets:
+            k = st.secrets["DART_API_KEY"]
+    except Exception:
+        pass
+    return k
 
 
-# --- DART 무한 대기 방지 (최대 6초 타임아웃) + FileExistsError 방지 ---
+DART_KEY = get_dart_key()
+
+
+# --- DART 무한 대기 방지 (최대 15초 타임아웃) + Secrets 연동 ---
 @st.cache_resource
 def init_dart(api_key):
     if not api_key:
         return None
     try:
         with ThreadPoolExecutor(max_workers=1) as ex:
-            return ex.submit(opendartreader.OpenDartReader, api_key).result(timeout=6)
+            return ex.submit(opendartreader.OpenDartReader, api_key).result(timeout=15)
     except Exception:
         return None
 
@@ -52,6 +63,13 @@ dart = init_dart(DART_KEY)
 
 KIS_APP_KEY = os.getenv("KIS_APP_KEY")
 KIS_APP_SECRET = os.getenv("KIS_APP_SECRET")
+try:
+    if not KIS_APP_KEY and "KIS_APP_KEY" in st.secrets:
+        KIS_APP_KEY = st.secrets["KIS_APP_KEY"]
+    if not KIS_APP_SECRET and "KIS_APP_SECRET" in st.secrets:
+        KIS_APP_SECRET = st.secrets["KIS_APP_SECRET"]
+except Exception:
+    pass
 KIS_BASE_URL = "https://openapi.koreainvestment.com:9443"
 
 SETTINGS_PATH = os.path.join(BASE_DIR, "user_settings.json")
@@ -119,7 +137,6 @@ def load_user_settings(user_id: str = "default") -> dict:
                     return merged
         except Exception:
             pass
-    # 로컬 백업 (기본 사용자일 때만 fallback)
     if user_id == "default" and os.path.exists(SETTINGS_PATH):
         try:
             with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
@@ -133,14 +150,12 @@ def load_user_settings(user_id: str = "default") -> dict:
 
 
 def save_user_settings(settings: dict, user_id: str = "default"):
-    # 1) 로컬 백업 저장
     if user_id == "default":
         try:
             with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
                 json.dump(settings, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
-    # 2) Supabase 클라우드 영구 저장
     url, key = get_supabase_creds()
     if url and key:
         try:
@@ -258,6 +273,61 @@ def fetch_kis_investor_df(code: str) -> pd.DataFrame:
     except Exception:
         pass
     return pd.DataFrame()
+
+
+# --- [DART 최근 5개년 재무제표 조회] ---
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_dart_financial_history(code: str, years: int = 5) -> pd.DataFrame:
+    if not dart:
+        return pd.DataFrame()
+
+    current_year = datetime.now().year
+    rows = []
+    for y in range(current_year - 1, current_year - 1 - years, -1):
+        try:
+            fs = dart.finstate(code, y, reprt_code="11011")  # 사업보고서
+            if fs is None or fs.empty:
+                continue
+            if "fs_div" in fs.columns:
+                cfs = fs[fs["fs_div"] == "CFS"]  # 연결재무제표 우선
+                fs = cfs if not cfs.empty else fs
+
+            def get_amt(account_names, col="thstrm_amount"):
+                for nm in account_names:
+                    row = fs[fs["account_nm"].astype(str).str.contains(nm, na=False)]
+                    if not row.empty and col in row.columns:
+                        raw = str(row[col].iloc[0]).replace(",", "").strip()
+                        try:
+                            return float(raw)
+                        except Exception:
+                            pass
+                return None
+
+            rev = get_amt(["매출액", "영업수익"], "thstrm_amount")
+            op = get_amt(["영업이익"], "thstrm_amount")
+            op_prev = get_amt(["영업이익"], "frmtrm_amount")
+            ni = get_amt(["당기순이익"], "thstrm_amount")
+            debt = get_amt(["부채총계"], "thstrm_amount")
+            equity = get_amt(["자본총계"], "thstrm_amount")
+
+            op_growth = ((op - op_prev) / abs(op_prev) * 100.0) if (op is not None and op_prev not in (None, 0)) else None
+            debt_ratio = (debt / equity * 100.0) if (debt is not None and equity and equity > 0) else None
+            roe = (ni / equity * 100.0) if (ni is not None and equity and equity > 0) else None
+
+            if any(v is not None for v in (rev, op, ni)):
+                rows.append({
+                    "사업연도": f"{y}년",
+                    "매출액(억)": round(rev / 1e8, 0) if rev is not None else None,
+                    "영업이익(억)": round(op / 1e8, 0) if op is not None else None,
+                    "영업이익 증가율(%)": round(op_growth, 1) if op_growth is not None else None,
+                    "당기순이익(억)": round(ni / 1e8, 0) if ni is not None else None,
+                    "부채비율(%)": round(debt_ratio, 1) if debt_ratio is not None else None,
+                    "ROE(%)": round(roe, 1) if roe is not None else None,
+                })
+        except Exception:
+            continue
+
+    return pd.DataFrame(rows)
 
 
 def start_kis_websocket(code):
@@ -481,6 +551,70 @@ def round_to_krx_tick(price):
     else:
         tick = 1000
     return int(round(price / tick) * tick)
+
+
+# --- [동적 손절가 / 1차 목표가 / 손익비 계산] ---
+def calc_dynamic_price_levels(df: pd.DataFrame, vp_lookback: int = 120) -> dict:
+    curr = df.iloc[-1]
+    close = float(curr["Close"])
+    atr = float(curr["ATR"]) if ("ATR" in df.columns and pd.notna(curr["ATR"])) else (close * 0.025)
+
+    stop_candidates = []
+    if len(df) >= 5:
+        stop_candidates.append(("5일저점", float(df["Low"].iloc[-5:].min()) * 0.99))
+    if pd.notna(curr.get("MA20")):
+        stop_candidates.append(("20일선", float(curr["MA20"]) * 0.99))
+    if pd.notna(curr.get("BB_Lower")):
+        stop_candidates.append(("BB하단", float(curr["BB_Lower"])))
+    stop_candidates.append(("ATR×1.8", close - atr * 1.8))
+
+    valid_stops = [
+        (lbl, p) for lbl, p in stop_candidates
+        if close * 0.88 <= p <= close * 0.98
+    ]
+    if valid_stops:
+        stop_label, raw_stop = max(valid_stops, key=lambda x: x[1])
+    else:
+        stop_label, raw_stop = "ATR×1.8", close - atr * 1.8
+    stop_loss = round_to_krx_tick(raw_stop)
+
+    target_candidates = []
+    vp = calc_volume_profile(df.tail(min(vp_lookback, len(df))), bins=20)
+    if vp and vp["poc_high"] > close * 1.03:
+        target_candidates.append(("POC저항", float(vp["poc_high"])))
+    if pd.notna(curr.get("BB_Upper")):
+        target_candidates.append(("BB상단", float(curr["BB_Upper"])))
+    if len(df) >= 20:
+        target_candidates.append(("20일고점", float(df["High"].iloc[-20:].max())))
+    if len(df) >= 60:
+        target_candidates.append(("60일고점", float(df["High"].iloc[-60:].max())))
+    target_candidates.append(("ATR×2.5", close + atr * 2.5))
+
+    valid_targets = [
+        (lbl, p) for lbl, p in target_candidates
+        if close * 1.04 <= p <= close * 1.35
+    ]
+    if valid_targets:
+        target_label, raw_target = min(valid_targets, key=lambda x: x[1])
+    else:
+        target_label, raw_target = "ATR×2.5", close + atr * 2.5
+    target_price = round_to_krx_tick(raw_target)
+
+    stop_pct = ((stop_loss - close) / close) * 100.0 if close > 0 else 0.0
+    target_pct = ((target_price - close) / close) * 100.0 if close > 0 else 0.0
+    risk = max(1.0, close - stop_loss)
+    reward = max(0.0, target_price - close)
+    rr_ratio = round(reward / risk, 2)
+
+    return {
+        "stop_loss": stop_loss,
+        "stop_label": stop_label,
+        "stop_pct": round(stop_pct, 1),
+        "target_price": target_price,
+        "target_label": target_label,
+        "target_pct": round(target_pct, 1),
+        "rr_ratio": rr_ratio,
+    }
 
 
 # --- 타임아웃(8초/6초) + 백업 종목 리스트 ---
@@ -2965,7 +3099,9 @@ if target:
     prev_close = int(df_daily_ind["Close"].iloc[-2]) if len(df_daily_ind) >= 2 else last_close
     chg_val = last_close - prev_close
     chg_pct = (chg_val / prev_close) * 100 if prev_close > 0 else 0.0
-    low3_stop = round_to_krx_tick(float(m["Low_3"])) if pd.notna(m["Low_3"]) else round_to_krx_tick(last_close * 0.96)
+
+    # 동적 손절가 / 목표가 / 손익비 계산
+    lv = calc_dynamic_price_levels(df_daily_ind, vp_lookback=120)
 
     render_live_header(code, name, market, marcap, last_close, chg_val, chg_pct)
 
@@ -3017,13 +3153,13 @@ if target:
         col1.metric("내 매수금액", f"{my_buy_total:,}원", f"{my_avg:,}원 × {my_qty:,}주")
         col2.metric("평가손익 / 수익률", f"{my_pnl:+,}원", f"{my_pnl_pct:+.2f}%")
         col3.metric("20일 낙폭", dd_txt)
-        col4.metric("손절가(3일저점)", f"{low3_stop:,}원")
-        col5.metric("목표가(+8%)", f"{round_to_krx_tick(last_close * 1.08):,}원")
+        col4.metric(f"손절가({lv['stop_label']})", f"{lv['stop_loss']:,}원", f"{lv['stop_pct']:+.1f}%")
+        col5.metric(f"1차 목표가({lv['target_label']})", f"{lv['target_price']:,}원", f"{lv['target_pct']:+.1f}% · 손익비 1:{lv['rr_ratio']}")
     else:
         col1, col2, col3, col4 = st.columns(4)
         col1.metric("20일 낙폭", dd_txt)
-        col2.metric("손절가(3일저점)", f"{low3_stop:,}원")
-        col3.metric("목표가(+8%)", f"{round_to_krx_tick(last_close * 1.08):,}원")
+        col2.metric(f"손절가({lv['stop_label']})", f"{lv['stop_loss']:,}원", f"{lv['stop_pct']:+.1f}%")
+        col3.metric(f"1차 목표가({lv['target_label']})", f"{lv['target_price']:,}원", f"{lv['target_pct']:+.1f}% · 손익비 1:{lv['rr_ratio']}")
         col4.metric("수급배수(5일)", vr_txt)
 
     render_live_signal_banner(code, ohlcv, params, market, market_indices, sensitivity=entry_sensitivity)
@@ -3134,7 +3270,50 @@ if target:
             st.info("KIS REST API 키가 연결되어 있지 않거나 장외 시간/조회 제한으로 수급 데이터를 불러오지 못했습니다.")
 
     with tab3:
-        st.subheader("최근 DART 공시 (60일)")
+        st.subheader(f"📊 {name} ({code}) 기본적 분석 & 재무상태")
+        p_info_tab = fetch_kis_price_info(code) if (KIS_APP_KEY and KIS_APP_SECRET) else {}
+        per = float(p_info_tab.get("per", 0) or 0)
+        pbr = float(p_info_tab.get("pbr", 0) or 0)
+        eps = float(p_info_tab.get("eps", 0) or 0)
+        bps = float(p_info_tab.get("bps", 0) or 0)
+
+        fc1, fc2, fc3, fc4 = st.columns(4)
+        fc1.metric("PER (주가수익비율)", f"{per:.2f}배" if per > 0 else "-", help="주가를 1주당 순이익(EPS)으로 나눈 값. 보통 10배 이하 저평가 참고, 고성장주는 더 높을 수 있음.")
+        fc2.metric("PBR (주가순자산비율)", f"{pbr:.2f}배" if pbr > 0 else "-", help="주가를 1주당 순자산(BPS)으로 나눈 값. 1배 미만이면 회사 청산가치보다 주가가 싸다는 뜻.")
+        fc3.metric("EPS (주당순이익)", f"{eps:,.0f}원" if eps != 0 else "-", help="기업이 1년 동안 주식 1주당 얼마의 순이익을 벌었는지 나타내는 수치.")
+        fc4.metric("BPS (주당순자산)", f"{bps:,.0f}원" if bps > 0 else "-", help="회사가 가진 순자산(자본총계)을 주식 수로 나눈 값.")
+
+        fair_per10 = round_to_krx_tick(eps * 10) if eps > 0 else 0
+        fair_graham = round_to_krx_tick((22.5 * eps * bps) ** 0.5) if (eps > 0 and bps > 0) else 0
+        st.markdown("#### 💡 간이 적정주가 (참고용)")
+        gc1, gc2, gc3 = st.columns(3)
+        gc1.metric("현재가", f"{last_close:,}원")
+        gc2.metric("수익가치 (EPS × 10배)", f"{fair_per10:,}원" if fair_per10 > 0 else "-")
+        gc3.metric("그레이엄 적정가", f"{fair_graham:,}원" if fair_graham > 0 else "-", help="보수적 가치투자 공식: √(22.5 × EPS × BPS)")
+
+        with st.expander("📖 PER · PBR · EPS · BPS · ROE · 부채비율 쉬운 설명 보기", expanded=False):
+            st.markdown("""
+            * **PER (주가수익비율 = 주가 ÷ EPS):** 지금 주가가 **1년 벌어들인 이익의 몇 배**인가를 나타냅니다. 숫자가 낮을수록 이익 대비 주가가 저렴하다는 뜻이지만, 성장 산업은 기대감이 반영돼 높게 형성됩니다.
+            * **PBR (주가순자산비율 = 주가 ÷ BPS):** 회사가 가진 **순자산(자본) 대비 주가가 몇 배**인가입니다. **1배 미만**이면 장부상 순자산보다 주가가 싸게 거래 중이라는 뜻입니다.
+            * **EPS (주당순이익):** 주식 **1주가 1년 동안 번 순이익**입니다. 꾸준히 우상향하는 기업이 좋습니다.
+            * **BPS (주당순자산):** 회사가 지금 문을 닫고 모든 빚을 갚았을 때 **주식 1주에 돌아가는 자산**입니다.
+            * **ROE (자기자본이익률 = 순이익 ÷ 자본총계):** 내 돈(자본)을 굴려 **몇 %의 이익을 냈는지** 보여줍니다. 일반적으로 **10% 이상**이면 수익성이 양호하다고 봅니다.
+            * **부채비율 (부채총계 ÷ 자본총계):** 자기자본 대비 빚의 비율입니다. 일반적으로 **100% 이하**면 안정적, **200% 초과**면 주의 깊게 살펴봅니다.
+            * **영업이익 증가율:** 전년 대비 본업(영업)에서 번 돈이 얼마나 늘었는지 보여줍니다.
+            """)
+
+        st.markdown("#### 🧾 최근 5개년 재무제표 요약 (DART 사업보고서)")
+        if dart:
+            with st.spinner("최근 5개년 재무제표를 불러오는 중..."):
+                fs_hist = fetch_dart_financial_history(code, years=5)
+            if not fs_hist.empty:
+                st.dataframe(fs_hist, use_container_width=True, hide_index=True)
+            else:
+                st.info("DART에 등록된 최근 5개년 사업보고서 재무데이터를 불러오지 못했습니다.")
+        else:
+            st.warning("DART API 연결이 지연되었거나 키(`DART_API_KEY`)가 Secrets에 설정되어 있지 않습니다.")
+
+        st.markdown("#### 📄 최근 DART 공시 (60일)")
         if dart:
             try:
                 df_dart = dart.list(code, start=(datetime.now() - timedelta(days=60)).strftime("%Y-%m-%d"))
@@ -3146,8 +3325,6 @@ if target:
                     st.info("최근 60일 내 주요 DART 공시가 없습니다.")
             except Exception as e:
                 st.warning(f"DART 공시 조회 오류: {e}")
-        else:
-            st.warning("DART API 연결이 지연되었거나 키가 설정되어 있지 않습니다.")
 
     with tab4:
         st.subheader("최신 뉴스 및 투자 심리 간이 진단")
