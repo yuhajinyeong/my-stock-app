@@ -1217,7 +1217,7 @@ def collect_indicator_markers(df: pd.DataFrame):
     return rsi_m, macd_m, stoch_m, adx_m
 
 
-# --- 메인(ON/OFF + 동적 매물대 + 거래량 매수/매도 분리 + 진입타점) + 보조지표 4종(화살표) + 외인·기관 수급 막대 ---
+# --- 메인(신한 MTS 스타일 반투명 툴팁 + 고정 범례 + 동적 매물대 + 거래량 매수/매도 분리 + 진입타점) + 보조지표 4종 + 외인·기관 수급 ---
 def render_mts_lightweight_chart(
     df: pd.DataFrame,
     market_name: str = "KOSPI",
@@ -1244,7 +1244,6 @@ def render_mts_lightweight_chart(
     show_ind_arrows = "보조지표 화살표" in show_opts
     show_supply = "수급(외인·기관)" in show_opts
 
-    # 외인·기관 일별 순매수 딕셔너리 생성 (YYYY-MM-DD -> qty)
     frgn_map, orgn_map = {}, {}
     if inv_df is not None and not inv_df.empty and "stck_bsop_date" in inv_df.columns:
         for _, ir in inv_df.iterrows():
@@ -1273,7 +1272,6 @@ def render_mts_lightweight_chart(
         o, h, l, c, v = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"]), float(row["Volume"])
         candles.append({"time": t_str, "open": round(o), "high": round(h), "low": round(l), "close": round(c)})
 
-        # 거래량 매수(빨강) / 매도(파랑) 추정 비율 분리: (종가-저가)/(고가-저가)
         rng = h - l
         buy_ratio = (c - l) / rng if rng > 0 else (1.0 if c >= o else 0.0)
         buy_ratio = max(0.0, min(1.0, buy_ratio))
@@ -1353,20 +1351,42 @@ def render_mts_lightweight_chart(
       <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
       <style>
         body {{ margin: 0; padding: 0; background: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
-        #info-bar {{
-          display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center;
-          padding: 6px 8px; background: #f8fafc; border: 1px solid #e5e9f0; border-bottom: none;
-          border-radius: 8px 8px 0 0; font-size: 11px; color: #334155; min-height: 36px;
-        }}
-        .lbl {{ color: #64748b; margin-right: 2px; }}
-        .up {{ color: #e53935; font-weight: 700; }}
-        .dn {{ color: #1e88e5; font-weight: 700; }}
         .pane-title {{
           font-size: 11px; font-weight: 700; color: #475569; background: #f8fafc;
           padding: 3px 8px; border-left: 1px solid #e5e9f0; border-right: 1px solid #e5e9f0;
           border-top: 1px solid #e5e9f0;
         }}
-        .chart-wrap {{ position: relative; width: 100%; border-left: 1px solid #e5e9f0; border-right: 1px solid #e5e9f0; }}
+        .up {{ color: #e53935; font-weight: 700; }}
+        .dn {{ color: #1e88e5; font-weight: 700; }}
+        .chart-wrap {{
+          position: relative; width: 100%; border-left: 1px solid #e5e9f0; border-right: 1px solid #e5e9f0;
+          border-top: 1px solid #e5e9f0; border-radius: 8px 8px 0 0; overflow: hidden;
+        }}
+        #main-legend {{
+          position: absolute; top: 6px; left: 8px; z-index: 10; font-size: 10px;
+          color: #475569; pointer-events: none; background: rgba(255,255,255,0.78);
+          padding: 2px 6px; border-radius: 4px;
+        }}
+        #mts-tooltip {{
+          position: absolute; top: 28px; left: 10px; z-index: 20; display: none;
+          min-width: 185px; background: rgba(20, 24, 31, 0.88); color: #f8fafc;
+          border-radius: 6px; padding: 8px 10px; font-size: 11px; line-height: 1.45;
+          box-shadow: 0 4px 14px rgba(0,0,0,0.28); backdrop-filter: blur(4px); pointer-events: auto;
+        }}
+        #mts-tooltip .tt-head {{
+          display: flex; justify-content: space-between; align-items: center;
+          font-weight: 700; font-size: 11px; color: #e2e8f0;
+          border-bottom: 1px solid rgba(255,255,255,0.16); padding-bottom: 3px; margin-bottom: 4px;
+        }}
+        #mts-tooltip .tt-close {{ cursor: pointer; color: #94a3b8; font-size: 13px; padding: 0 2px; }}
+        #mts-tooltip .tt-row {{ display: flex; justify-content: space-between; gap: 10px; font-variant-numeric: tabular-nums; }}
+        #mts-tooltip .tt-lbl {{ color: #cbd5e1; }}
+        #mts-tooltip .tt-sec {{
+          color: #94a3b8; font-size: 10px; margin-top: 4px;
+          border-top: 1px solid rgba(255,255,255,0.10); padding-top: 3px; font-weight: 600;
+        }}
+        #mts-tooltip .tt-up {{ color: #ff6b6b; font-weight: 700; }}
+        #mts-tooltip .tt-dn {{ color: #60a5fa; font-weight: 700; }}
         #vp-canvas {{ position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }}
         #main-chart {{ position: relative; z-index: 2; width: 100%; height: 440px; }}
         .chart-box {{ width: 100%; border-left: 1px solid #e5e9f0; border-right: 1px solid #e5e9f0; }}
@@ -1374,13 +1394,21 @@ def render_mts_lightweight_chart(
       </style>
     </head>
     <body>
-      <div id="info-bar">
-        <span id="i-date" style="font-weight:700; color:#0f172a;">차트 봉을 터치하세요</span>
-        <span id="i-ohlc"></span>
-        <span id="i-vol"></span>
-        <span id="i-ma"></span>
-      </div>
       <div class="chart-wrap" style="height: 440px;">
+        <div id="main-legend">
+          <span style="color:#ff8f00;">■</span>5
+          <span style="color:#00897b;">■</span>10
+          <span style="color:#d81b60;">■</span>20
+          <span style="color:#5e35b1;">■</span>60
+          <span style="color:#64748b;">■</span>BB(20,2)
+        </div>
+        <div id="mts-tooltip">
+          <div class="tt-head">
+            <span id="tt-date">-</span>
+            <span class="tt-close" id="tt-close">×</span>
+          </div>
+          <div id="tt-body"></div>
+        </div>
         <canvas id="vp-canvas"></canvas>
         <div id="main-chart"></div>
       </div>
@@ -1445,7 +1473,7 @@ def render_mts_lightweight_chart(
             vertLine: {{ visible: true, labelVisible: showTime }},
             horzLine: {{ visible: true, labelVisible: true }},
           }},
-          rightPriceScale: {{ borderColor: '#e2e8f0', minimumWidth: 68 }},
+          rightPriceScale: {{ borderColor: '#e2e8f0', minimumWidth: 72 }},
           timeScale: {{ borderColor: '#e2e8f0', visible: showTime, timeVisible: false, rightOffset: 3 }},
           handleScroll: {{ mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false }},
           handleScale: {{ axisPressedMouseMove: true, mouseWheel: true, pinch: true }},
@@ -1464,7 +1492,7 @@ def render_mts_lightweight_chart(
         if (markers.length) candleSeries.setMarkers(markers);
 
         // 거래량 매수(빨강) / 매도(파랑) 색깔 분리
-        const totalVolSeries = mainChart.addHistogramSeries({{ priceFormat: {{ type: 'volume' }}, priceScaleId: 'vol' }});
+        const totalVolSeries = mainChart.addHistogramSeries({{ priceFormat: {{ type: 'volume' }}, priceScaleId: 'vol', lastValueVisible: false }});
         const buyVolSeries = mainChart.addHistogramSeries({{ priceFormat: {{ type: 'volume' }}, priceScaleId: 'vol', priceLineVisible: false, lastValueVisible: false }});
         mainChart.priceScale('vol').applyOptions({{ scaleMargins: {{ top: 0.80, bottom: 0.0 }} }});
         totalVolSeries.setData(sellVols);
@@ -1477,11 +1505,11 @@ def render_mts_lightweight_chart(
           mainChart.addLineSeries({{ color: '#5e35b1', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(ma60Data);
         }}
         if ({'true' if show_bb else 'false'}) {{
-          mainChart.addLineSeries({{ color: 'rgba(100,116,139,0.6)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(bbUpperData);
-          mainChart.addLineSeries({{ color: 'rgba(100,116,139,0.6)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(bbLowerData);
+          mainChart.addLineSeries({{ color: 'rgba(100,116,139,0.55)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(bbUpperData);
+          mainChart.addLineSeries({{ color: 'rgba(100,116,139,0.55)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(bbLowerData);
         }}
         if ({'true' if show_hma else 'false'}) {{
-          mainChart.addLineSeries({{ lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(hmaData);
+          mainChart.addLineSeries({{ lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(hmaData);
         }}
 
         // [동적 매물대] 현재 화면에 보이는 캔들 범위에 맞춰 실시간 재계산 + POC 선 표시
@@ -1530,7 +1558,7 @@ def render_mts_lightweight_chart(
           }}
           if (maxV <= 0) return;
 
-          const priceAxisW = 68;
+          const priceAxisW = 72;
           const plotRight = w - priceAxisW;
           const maxBarW = Math.min(plotRight * 0.28, 160);
 
@@ -1561,12 +1589,12 @@ def render_mts_lightweight_chart(
 
         const rsiEl = document.getElementById('rsi-chart');
         const rsiChart = LightweightCharts.createChart(rsiEl, baseOpts(rsiEl, false));
-        const rsiS = rsiChart.addLineSeries({{ color: '#7e57c2', lineWidth: 1.5, priceLineVisible: false, crosshairMarkerVisible: false }});
+        const rsiS = rsiChart.addLineSeries({{ color: '#7e57c2', lineWidth: 1.4, priceLineVisible: false, crosshairMarkerVisible: false }});
         rsiS.setData(rsiData);
         if (rsiMarkers.length) rsiS.setMarkers(rsiMarkers);
         rsiChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(rsiSigData);
-        rsiS.createPriceLine({{ price: 70, color: 'rgba(229,57,53,0.5)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
-        rsiS.createPriceLine({{ price: 30, color: 'rgba(22,163,74,0.6)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
+        rsiS.createPriceLine({{ price: 70, color: 'rgba(229,57,53,0.45)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
+        rsiS.createPriceLine({{ price: 30, color: 'rgba(22,163,74,0.55)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
 
         const macdEl = document.getElementById('macd-chart');
         const macdChart = LightweightCharts.createChart(macdEl, baseOpts(macdEl, false));
@@ -1574,20 +1602,20 @@ def render_mts_lightweight_chart(
         const macdS = macdChart.addLineSeries({{ color: '#e53935', lineWidth: 1.3, priceLineVisible: false, crosshairMarkerVisible: false }});
         macdS.setData(macdData);
         if (macdMarkers.length) macdS.setMarkers(macdMarkers);
-        macdChart.addLineSeries({{ color: '#1e88e5', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(macdSigData);
+        macdChart.addLineSeries({{ color: '#1e88e5', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(macdSigData);
 
         const stochEl = document.getElementById('stoch-chart');
         const stochChart = LightweightCharts.createChart(stochEl, baseOpts(stochEl, false));
-        const stochKS = stochChart.addLineSeries({{ color: '#e53935', lineWidth: 1.4, priceLineVisible: false, crosshairMarkerVisible: false }});
+        const stochKS = stochChart.addLineSeries({{ color: '#e53935', lineWidth: 1.3, priceLineVisible: false, crosshairMarkerVisible: false }});
         stochKS.setData(stochKData);
         if (stochMarkers.length) stochKS.setMarkers(stochMarkers);
-        stochChart.addLineSeries({{ color: '#1e88e5', lineWidth: 1.3, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(stochDData);
-        stochKS.createPriceLine({{ price: 80, color: 'rgba(229,57,53,0.5)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
-        stochKS.createPriceLine({{ price: 20, color: 'rgba(22,163,74,0.6)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
+        stochChart.addLineSeries({{ color: '#1e88e5', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }}).setData(stochDData);
+        stochKS.createPriceLine({{ price: 80, color: 'rgba(229,57,53,0.45)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
+        stochKS.createPriceLine({{ price: 20, color: 'rgba(22,163,74,0.55)', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }});
 
         const adxEl = document.getElementById('adx-chart');
         const adxChart = LightweightCharts.createChart(adxEl, baseOpts(adxEl, !hasSupply));
-        const adxS = adxChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.4, priceLineVisible: false, crosshairMarkerVisible: false }});
+        const adxS = adxChart.addLineSeries({{ color: '#ff8f00', lineWidth: 1.3, priceLineVisible: false, crosshairMarkerVisible: false }});
         adxS.setData(adxData);
         const pdiS = adxChart.addLineSeries({{ color: '#e53935', lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }});
         pdiS.setData(pdiData);
@@ -1637,32 +1665,71 @@ def render_mts_lightweight_chart(
         const fmt = (n) => n !== undefined && n !== null ? Number(n).toLocaleString('ko-KR') : '-';
         const byTime = (arr, t) => arr.find((x) => x.time === t);
 
-        function updateAllInfo(tStr) {{
-          if (!tStr && candles.length > 0) tStr = candles[candles.length - 1].time;
-          const cData = byTime(candles, tStr);
-          const vData = byTime(sellVols, tStr);
-          const bData = byTime(buyVols, tStr);
-          if (!cData) return;
+        // 신한 MTS 스타일 반투명 다크 툴팁 제어
+        const ttEl = document.getElementById('mts-tooltip');
+        const ttDate = document.getElementById('tt-date');
+        const ttBody = document.getElementById('tt-body');
+        document.getElementById('tt-close').addEventListener('click', () => {{
+          ttEl.style.display = 'none';
+        }});
 
-          const isUp = cData.close >= cData.open;
-          const cls = isUp ? 'up' : 'dn';
-          document.getElementById('i-date').innerText = tStr;
-          document.getElementById('i-ohlc').innerHTML =
-            `<span class="lbl">시</span>${{fmt(cData.open)}} ` +
-            `<span class="lbl">고</span><span class="up">${{fmt(cData.high)}}</span> ` +
-            `<span class="lbl">저</span><span class="dn">${{fmt(cData.low)}}</span> ` +
-            `<span class="lbl">종</span><span class="${{cls}}">${{fmt(cData.close)}}</span>`;
-          if (vData) {{
-            const buyPct = vData.value > 0 && bData ? Math.round((bData.value / vData.value) * 100) : 0;
-            document.getElementById('i-vol').innerHTML =
-              `<span class="lbl">거래량</span>${{fmt(vData.value)}} (<span class="up">매수${{buyPct}}%</span>/<span class="dn">매도${{100 - buyPct}}%</span>)`;
+        function pctStr(val, base) {{
+          if (val === undefined || base === undefined || base === 0) return '';
+          const p = ((val - base) / base) * 100;
+          const cls = p > 0 ? 'tt-up' : (p < 0 ? 'tt-dn' : '');
+          return `<span class="${{cls}}">${{p >= 0 ? '+' : ''}}${{p.toFixed(2)}}%</span>`;
+        }}
+
+        function updateTooltip(tStr, pointX) {{
+          if (!tStr) {{ ttEl.style.display = 'none'; return; }}
+          const idx = candles.findIndex((x) => x.time === tStr);
+          if (idx < 0) return;
+          const c = candles[idx];
+          const prevC = idx > 0 ? candles[idx - 1].close : c.open;
+          const v = sellVols[idx];
+          const prevV = idx > 0 && sellVols[idx - 1] ? sellVols[idx - 1].value : 0;
+
+          const m5 = byTime(ma5Data, tStr), m10 = byTime(ma10Data, tStr);
+          const m20 = byTime(ma20Data, tStr), m60 = byTime(ma60Data, tStr);
+          const bbu = byTime(bbUpperData, tStr), bbl = byTime(bbLowerData, tStr);
+
+          ttDate.innerText = tStr;
+          let html = '';
+          html += `<div class="tt-row"><span class="tt-lbl">종가</span><span>${{fmt(c.close)}} ${{pctStr(c.close, prevC)}}</span></div>`;
+          html += `<div class="tt-row"><span class="tt-lbl">시가</span><span>${{fmt(c.open)}} ${{pctStr(c.open, prevC)}}</span></div>`;
+          html += `<div class="tt-row"><span class="tt-lbl">고가</span><span>${{fmt(c.high)}} ${{pctStr(c.high, prevC)}}</span></div>`;
+          html += `<div class="tt-row"><span class="tt-lbl">저가</span><span>${{fmt(c.low)}} ${{pctStr(c.low, prevC)}}</span></div>`;
+          if (v) {{
+            html += `<div class="tt-row"><span class="tt-lbl">거래량</span><span>${{fmt(v.value)}} ${{pctStr(v.value, prevV)}}</span></div>`;
           }}
 
-          const m5 = byTime(ma5Data, tStr), m20 = byTime(ma20Data, tStr), m60 = byTime(ma60Data, tStr);
-          document.getElementById('i-ma').innerHTML =
-            (m5 && m5.value !== undefined ? `<span style="color:#ff8f00;">5:${{fmt(m5.value)}}</span> ` : '') +
-            (m20 && m20.value !== undefined ? `<span style="color:#d81b60;">20:${{fmt(m20.value)}}</span> ` : '') +
-            (m60 && m60.value !== undefined ? `<span style="color:#5e35b1;">60:${{fmt(m60.value)}}</span>` : '');
+          html += `<div class="tt-sec">주가이동평균</div>`;
+          if (m5 && m5.value !== undefined) html += `<div class="tt-row"><span style="color:#ffb74d;">이평 5</span><span>${{fmt(m5.value)}}</span></div>`;
+          if (m10 && m10.value !== undefined) html += `<div class="tt-row"><span style="color:#4db6ac;">이평 10</span><span>${{fmt(m10.value)}}</span></div>`;
+          if (m20 && m20.value !== undefined) html += `<div class="tt-row"><span style="color:#f48fb1;">이평 20</span><span>${{fmt(m20.value)}}</span></div>`;
+          if (m60 && m60.value !== undefined) html += `<div class="tt-row"><span style="color:#b39ddb;">이평 60</span><span>${{fmt(m60.value)}}</span></div>`;
+
+          if ((bbu && bbu.value !== undefined) || (bbl && bbl.value !== undefined)) {{
+            html += `<div class="tt-sec">Bollinger Band</div>`;
+            if (bbu && bbu.value !== undefined) html += `<div class="tt-row"><span class="tt-lbl">BB_상한</span><span>${{fmt(bbu.value)}}</span></div>`;
+            if (bbl && bbl.value !== undefined) html += `<div class="tt-row"><span class="tt-lbl">BB_하한</span><span>${{fmt(bbl.value)}}</span></div>`;
+          }}
+
+          ttBody.innerHTML = html;
+          ttEl.style.display = 'block';
+
+          const w = mainEl.clientWidth;
+          if (pointX !== undefined && pointX < w * 0.5) {{
+            ttEl.style.left = 'auto';
+            ttEl.style.right = '82px';
+          }} else {{
+            ttEl.style.left = '10px';
+            ttEl.style.right = 'auto';
+          }}
+        }}
+
+        function updateAllInfo(tStr) {{
+          if (!tStr && candles.length > 0) tStr = candles[candles.length - 1].time;
 
           const r = byTime(rsiData, tStr), rs = byTime(rsiSigData, tStr);
           if (r && r.value !== undefined) document.getElementById('v-rsi').innerHTML = `<span style="color:#7e57c2;">${{r.value}}</span>` + (rs && rs.value !== undefined ? ` / <span style="color:#ff8f00;">Sig ${{rs.value}}</span>` : '');
@@ -1696,6 +1763,7 @@ def render_mts_lightweight_chart(
                 if (other.chart !== chart) other.chart.clearCrosshairPosition();
               }});
               updateAllInfo(null);
+              updateTooltip(null);
             }} else {{
               const t = param.time;
               chartInfos.forEach((other) => {{
@@ -1709,6 +1777,7 @@ def render_mts_lightweight_chart(
                 }}
               }});
               updateAllInfo(t);
+              updateTooltip(t, param.point ? param.point.x : undefined);
             }}
             isSyncingCrosshair = false;
           }});
