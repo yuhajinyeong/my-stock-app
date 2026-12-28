@@ -53,6 +53,51 @@ KIS_APP_KEY = os.getenv("KIS_APP_KEY")
 KIS_APP_SECRET = os.getenv("KIS_APP_SECRET")
 KIS_BASE_URL = "https://openapi.koreainvestment.com:9443"
 
+SETTINGS_PATH = os.path.join(BASE_DIR, "user_settings.json")
+ALL_CHART_OPTS = [
+    "이평선(5·10·20·60)",
+    "볼린저밴드",
+    "HMA",
+    "반투명 매물대(POC)",
+    "진입타점 마커",
+    "보조지표 화살표",
+    "RSI",
+    "MACD",
+    "스토캐스틱",
+    "ADX",
+    "수급(외인·기관)",
+]
+DEFAULT_SETTINGS = {
+    "favorites": ["삼성전자", "SK하이닉스"],
+    "positions": {},  # 예: {"005930": {"avg_price": 75000, "qty": 10}}
+    "history_years": 3,
+    "entry_sensitivity": "보통",
+    "show_opts": ALL_CHART_OPTS.copy(),
+    "timeframe": "일",
+    "period_label": "3개월",
+}
+
+
+def load_user_settings() -> dict:
+    if os.path.exists(SETTINGS_PATH):
+        try:
+            with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+                merged = DEFAULT_SETTINGS.copy()
+                merged.update(saved)
+                return merged
+        except Exception:
+            pass
+    return DEFAULT_SETTINGS.copy()
+
+
+def save_user_settings(settings: dict):
+    try:
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(settings, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
 
 # --- [KIS WebSocket + REST 토큰 전역 저장소] ---
 @st.cache_resource
@@ -171,7 +216,7 @@ def start_kis_websocket(code):
 
     mgr["current_code"] = code
     mgr["error"] = None
-    my_code = code  # 현재 스레드가 담당하는 종목 기억
+    my_code = code
 
     def _run():
         try:
@@ -240,7 +285,6 @@ def start_kis_websocket(code):
                             pass
 
             def on_error(ws, error):
-                # 다른 종목으로 이미 넘어간 뒤 닫히면서 난 에러는 무시
                 if mgr["current_code"] == my_code:
                     mgr["error"] = str(error)
                     mgr["connected"] = False
@@ -346,6 +390,8 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+if "user_settings" not in st.session_state:
+    st.session_state["user_settings"] = load_user_settings()
 if "unified_results" not in st.session_state:
     st.session_state["unified_results"] = None
 if "unified_mode_label" not in st.session_state:
@@ -641,7 +687,6 @@ def evaluate_base_candle_pullback(
     ma5 = float(curr["MA5"]) if pd.notna(curr["MA5"]) else close
     ma10 = float(curr["MA10"]) if pd.notna(curr["MA10"]) else close
 
-    # 1) 최근 N거래일 이내 기준봉 후보 중 거래량이 가장 큰 대장 기준봉 선택
     max_lookback = min(cfg["lookback"], len(df) - 22)
     if max_lookback < 1:
         return None
@@ -675,20 +720,16 @@ def evaluate_base_candle_pullback(
     base_date_str = df.index[base_idx].strftime("%m/%d")
     days_since = abs(base_idx) - 1
 
-    # 2) 손절선(기준봉 시가) 훼손 여부 체크
     if close < base_open:
         return None
 
-    # 3) 거래량 마름 확인 (하락·횡보 중 거래량이 터지면 가짜 눌림목으로 제외)
     vol_dry_ratio = (curr_vol / base_vol) if base_vol > 0 else 1.0
     if vol_dry_ratio > cfg["dry_ratio"]:
         return None
 
-    # 4) 1차(상단·5일선) / 2차(중심값·10일선) 타점 판정
     near_1st = (close >= base_mid and close <= base_upper_third * 1.02) or (abs(close - ma5) / ma5 <= 0.025)
     near_2nd = (base_open * 1.01 <= close <= base_mid * 1.02) or (abs(close - ma10) / ma10 <= 0.025)
 
-    # 당일 장대음봉으로 밀리는 중이면 관망
     day_chg = ((close - open_p) / open_p) * 100 if open_p > 0 else 0.0
     if day_chg <= -3.5:
         return None
@@ -1491,20 +1532,7 @@ def render_mts_lightweight_chart(
     inv_df: pd.DataFrame = None,
     sensitivity: str = "보통",
 ):
-    default_opts = [
-        "이평선(5·10·20·60)",
-        "볼린저밴드",
-        "HMA",
-        "반투명 매물대(POC)",
-        "진입타점 마커",
-        "보조지표 화살표",
-        "RSI",
-        "MACD",
-        "스토캐스틱",
-        "ADX",
-        "수급(외인·기관)",
-    ]
-    show_opts = show_opts if show_opts is not None else default_opts
+    show_opts = show_opts if show_opts is not None else ALL_CHART_OPTS
     show_ma = "이평선(5·10·20·60)" in show_opts
     show_bb = "볼린저밴드" in show_opts
     show_hma = "HMA" in show_opts
@@ -2197,18 +2225,17 @@ def render_live_signal_banner(code: str, ohlcv_df: pd.DataFrame, params: dict, m
         st.info(f"{prefix}현재 기준으로 실전 타점(기준봉눌림/눌림목/POC돌파/낙폭반등, 민감도:{sensitivity})이 포착되지 않았습니다.{mkt_note}")
 
 
+# --- 실시간 헤더 (WebSocket + KIS REST API 백업) ---
 @st.fragment(run_every=3)
 def render_live_header(code, name, market, marcap, fallback_close, fallback_diff, fallback_pct):
     mgr = get_kis_manager()
     live = mgr["live_data"].get(code)
     now_ts = time.time()
 
-    # 1) WebSocket 실시간 데이터가 최근 5초 이내에 들어온 경우
     if live and (now_ts - live.get("ts", 0) < 5):
         price, diff, rate = live["price"], live["diff"], live["rate"]
         status_badge = f"<span style='font-size:12px; background:#dcfce7; color:#15803d; padding:2px 8px; border-radius:999px; font-weight:700;'>● KIS 실시간 ({live['time']})</span>"
     else:
-        # 2) WebSocket이 끊겼거나 막힌 경우 -> KIS REST API로 현재가 백업 조회
         p_info = fetch_kis_price_info(code) if (KIS_APP_KEY and KIS_APP_SECRET) else {}
         if p_info and p_info.get("stck_prpr"):
             price = int(p_info["stck_prpr"])
@@ -2240,6 +2267,7 @@ st.title("📈 한국 주식 통합 분석기")
 df_krx = get_krx_list()
 index_start = (datetime.now() - timedelta(days=365 * 3)).strftime("%Y-%m-%d")
 market_indices = get_market_index_data(index_start)
+saved_s = st.session_state["user_settings"]
 
 with st.sidebar:
     st.header("🎯 통합 종목 스캐너")
@@ -2368,20 +2396,32 @@ with st.sidebar:
                 st.rerun()
 
     st.divider()
-    st.header("⚙️ 차트 및 지표 설정")
+    st.header("⚙️ 차트 및 지표 설정 (자동 저장)")
+    sens_opts = ["느슨함", "보통", "엄격"]
+    sens_idx = sens_opts.index(saved_s["entry_sensitivity"]) if saved_s["entry_sensitivity"] in sens_opts else 1
     entry_sensitivity = st.radio(
         "🎯 진입타점 민감도 (차트·스캐너·백테스트 공통)",
-        ["느슨함", "보통", "엄격"],
-        index=1,
+        sens_opts,
+        index=sens_idx,
         horizontal=True,
         key="entry_sensitivity",
     )
+    if entry_sensitivity != saved_s["entry_sensitivity"]:
+        saved_s["entry_sensitivity"] = entry_sensitivity
+        save_user_settings(saved_s)
+
+    hy_opts = [1, 2, 3, 5, 0]
+    hy_idx = hy_opts.index(saved_s["history_years"]) if saved_s["history_years"] in hy_opts else 2
     history_years = st.selectbox(
         "차트 과거 데이터 조회 기간",
-        [1, 2, 3, 5, 0],
-        index=2,
+        hy_opts,
+        index=hy_idx,
         format_func=lambda x: "상장 전체" if x == 0 else f"최근 {x}년",
     )
+    if history_years != saved_s["history_years"]:
+        saved_s["history_years"] = history_years
+        save_user_settings(saved_s)
+
     with st.expander("🔧 지표 수치 직접 변경", expanded=False):
         hma_period = st.number_input("HMA 기간", 3, 60, 9, 1)
         bb_period = st.number_input("볼린저밴드 기간", 5, 60, 20, 1)
@@ -2410,6 +2450,50 @@ st.caption(
     f"KOSPI {'🟢 상승장' if kp_ok else '🔴 조정장'} | "
     f"KOSDAQ {'🟢 상승장' if kq_ok else '🔴 조정장'}"
 )
+
+# --- 메인 화면: 즐겨찾기 & 거래대금 상위 15종목 ---
+st.markdown("### ⭐ 내 즐겨찾기")
+fav_list = saved_s.get("favorites", [])
+positions_map = saved_s.get("positions", {})
+if fav_list:
+    fav_cols = st.columns(min(6, max(1, len(fav_list))))
+    for i, f_name in enumerate(fav_list):
+        with fav_cols[i % len(fav_cols)]:
+            if st.button(f"⭐ {f_name}", key=f"fav_btn_{f_name}", use_container_width=True):
+                st.session_state["selected_target"] = f_name
+                st.rerun()
+else:
+    st.caption("아직 등록된 즐겨찾기 종목이 없습니다. 아래 종목 헤더 옆의 '즐겨찾기에 추가' 버튼을 눌러보세요.")
+
+with st.expander("🔥 거래대금 상위 15종목 (행 클릭 시 바로 분석)", expanded=True):
+    if "Amount" in df_krx.columns:
+        top_df = df_krx[~df_krx["Name"].astype(str).str.contains("스팩|ETN|ETF|리츠", na=False)].copy()
+        top_df = top_df.sort_values(by="Amount", ascending=False).head(15).reset_index(drop=True)
+        chg_col_main = "ChangesRatio" if "ChangesRatio" in top_df.columns else ("ChagesRatio" if "ChagesRatio" in top_df.columns else None)
+        disp_top = pd.DataFrame({
+            "순위": range(1, len(top_df) + 1),
+            "종목명": top_df["Name"].astype(str),
+            "코드": top_df["Code"].astype(str),
+            "시장": top_df["Market"].astype(str) if "Market" in top_df.columns else "",
+            "현재가": pd.to_numeric(top_df["Close"], errors="coerce").fillna(0).astype(int) if "Close" in top_df.columns else 0,
+            "등락률(%)": pd.to_numeric(top_df[chg_col_main], errors="coerce").round(2).fillna(0.0) if chg_col_main else 0.0,
+            "거래대금(억)": (pd.to_numeric(top_df["Amount"], errors="coerce").fillna(0) / 1_0000_0000).round(0).astype(int),
+        })
+        top_event = st.dataframe(
+            disp_top,
+            use_container_width=True,
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="top15_table",
+        )
+        if top_event.selection.rows:
+            clicked_top = disp_top.iloc[top_event.selection.rows[0]]["종목명"]
+            if st.session_state["selected_target"] != clicked_top:
+                st.session_state["selected_target"] = clicked_top
+                st.rerun()
+    else:
+        st.info("거래대금(Amount) 데이터를 불러오지 못했습니다.")
 
 if run_unified_btn:
     found = []
@@ -2788,14 +2872,62 @@ if target:
 
     render_live_header(code, name, market, marcap, last_close, chg_val, chg_pct)
 
+    # --- 즐겨찾기 추가/해제 토글 버튼 ---
+    fav_list = saved_s.get("favorites", [])
+    is_fav = name in fav_list
+    if st.button("💔 즐겨찾기 해제" if is_fav else "⭐ 즐겨찾기에 추가", key=f"toggle_fav_{code}"):
+        if is_fav:
+            fav_list.remove(name)
+        else:
+            fav_list.append(name)
+        saved_s["favorites"] = fav_list
+        save_user_settings(saved_s)
+        st.rerun()
+
+    # --- 내 매수 정보(평단가·수량) 입력 및 자동 저장 ---
+    positions = saved_s.setdefault("positions", {})
+    my_pos = positions.get(code, {"avg_price": 0, "qty": 0})
+
+    with st.expander(f"💰 내 매수 정보 입력 ({name})", expanded=(my_pos.get("avg_price", 0) > 0)):
+        p_c1, p_c2, p_c3 = st.columns([1.2, 1.0, 0.8])
+        with p_c1:
+            in_avg = st.number_input("내 매수단가 (원)", min_value=0, step=100, value=int(my_pos.get("avg_price", 0)), key=f"avg_{code}")
+        with p_c2:
+            in_qty = st.number_input("보유 수량 (주)", min_value=0, step=1, value=int(my_pos.get("qty", 0)), key=f"qty_{code}")
+        with p_c3:
+            st.write("")
+            if st.button("저장", key=f"save_pos_{code}", use_container_width=True):
+                if in_avg > 0 and in_qty > 0:
+                    positions[code] = {"avg_price": int(in_avg), "qty": int(in_qty)}
+                else:
+                    positions.pop(code, None)
+                saved_s["positions"] = positions
+                save_user_settings(saved_s)
+                st.rerun()
+
     dd_txt = f"{m['Drawdown_20']:.1f}%" if pd.notna(m.get("Drawdown_20")) else "-"
     vr_txt = f"{m['Vol_Ratio5']:.2f}배" if pd.notna(m.get("Vol_Ratio5")) else "-"
 
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("20일 낙폭", dd_txt)
-    col2.metric("손절가(3일저점)", f"{low3_stop:,}원")
-    col3.metric("목표가(+8%)", f"{round_to_krx_tick(last_close * 1.08):,}원")
-    col4.metric("수급배수(5일)", vr_txt)
+    my_avg = int(positions.get(code, {}).get("avg_price", 0))
+    my_qty = int(positions.get(code, {}).get("qty", 0))
+    my_buy_total = my_avg * my_qty
+    my_eval_total = last_close * my_qty
+    my_pnl = my_eval_total - my_buy_total
+    my_pnl_pct = ((last_close - my_avg) / my_avg * 100) if my_avg > 0 else 0.0
+
+    if my_buy_total > 0:
+        col1, col2, col3, col4, col5 = st.columns(5)
+        col1.metric("내 매수금액", f"{my_buy_total:,}원", f"{my_avg:,}원 × {my_qty:,}주")
+        col2.metric("평가손익 / 수익률", f"{my_pnl:+,}원", f"{my_pnl_pct:+.2f}%")
+        col3.metric("20일 낙폭", dd_txt)
+        col4.metric("손절가(3일저점)", f"{low3_stop:,}원")
+        col5.metric("목표가(+8%)", f"{round_to_krx_tick(last_close * 1.08):,}원")
+    else:
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("20일 낙폭", dd_txt)
+        col2.metric("손절가(3일저점)", f"{low3_stop:,}원")
+        col3.metric("목표가(+8%)", f"{round_to_krx_tick(last_close * 1.08):,}원")
+        col4.metric("수급배수(5일)", vr_txt)
 
     render_live_signal_banner(code, ohlcv, params, market, market_indices, sensitivity=entry_sensitivity)
 
@@ -2809,40 +2941,36 @@ if target:
     ])
 
     with tab1:
+        tf_opts = ["일", "주", "월"]
+        tf_idx = tf_opts.index(saved_s["timeframe"]) if saved_s["timeframe"] in tf_opts else 0
+        pl_opts = ["1개월", "3개월", "6개월", "1년", "전체"]
+        pl_idx = pl_opts.index(saved_s["period_label"]) if saved_s["period_label"] in pl_opts else 1
+
         ctrl1, ctrl2, ctrl3 = st.columns([0.9, 1.8, 0.9])
         with ctrl1:
-            timeframe = st.radio("봉 주기", ["일", "주", "월"], horizontal=True, label_visibility="collapsed")
+            timeframe = st.radio("봉 주기", tf_opts, index=tf_idx, horizontal=True, label_visibility="collapsed")
+            if timeframe != saved_s["timeframe"]:
+                saved_s["timeframe"] = timeframe
+                save_user_settings(saved_s)
         with ctrl2:
-            period_label = st.radio(
-                "표시 기간",
-                ["1개월", "3개월", "6개월", "1년", "전체"],
-                index=1,
-                horizontal=True,
-                label_visibility="collapsed",
-            )
+            period_label = st.radio("표시 기간", pl_opts, index=pl_idx, horizontal=True, label_visibility="collapsed")
+            if period_label != saved_s["period_label"]:
+                saved_s["period_label"] = period_label
+                save_user_settings(saved_s)
         with ctrl3:
             if st.button("🔄 차트 최신가 반영", use_container_width=True):
                 st.rerun()
 
-        all_chart_opts = [
-            "이평선(5·10·20·60)",
-            "볼린저밴드",
-            "HMA",
-            "반투명 매물대(POC)",
-            "진입타점 마커",
-            "보조지표 화살표",
-            "RSI",
-            "MACD",
-            "스토캐스틱",
-            "ADX",
-            "수급(외인·기관)",
-        ]
+        saved_opts = [o for o in saved_s.get("show_opts", ALL_CHART_OPTS) if o in ALL_CHART_OPTS]
         show_opts = st.multiselect(
             "표시 항목 및 보조지표 ON/OFF",
-            all_chart_opts,
-            default=all_chart_opts,
+            ALL_CHART_OPTS,
+            default=saved_opts if saved_opts else ALL_CHART_OPTS,
             label_visibility="collapsed",
         )
+        if show_opts != saved_s.get("show_opts"):
+            saved_s["show_opts"] = show_opts
+            save_user_settings(saved_s)
 
         tf_len = len(resample_ohlcv(ohlcv, timeframe))
         period_bars = (
