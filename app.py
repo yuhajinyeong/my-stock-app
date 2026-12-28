@@ -2468,7 +2468,7 @@ index_start = (datetime.now() - timedelta(days=365 * 3)).strftime("%Y-%m-%d")
 market_indices = get_market_index_data(index_start)
 
 with st.sidebar:
-    st.header("👤 내 계정 (Supabase 영구 저장)")
+    st.header("👤 내 계정")
     sb_url, sb_key = get_supabase_creds()
     if sb_url and sb_key:
         st.caption(f"🟢 클라우드 연결됨 · 현재: **{st.session_state['user_label']}**")
@@ -3307,7 +3307,20 @@ if target:
             with st.spinner("최근 5개년 재무제표를 불러오는 중..."):
                 fs_hist = fetch_dart_financial_history(code, years=5)
             if not fs_hist.empty:
-                st.dataframe(fs_hist, use_container_width=True, hide_index=True)
+                st.dataframe(
+                    fs_hist,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "매출액(억)": st.column_config.NumberColumn("매출액(억)", format="%,d"),
+                        "영업이익(억)": st.column_config.NumberColumn("영업이익(억)", format="%,d"),
+                        "영업이익 증가율(%)": st.column_config.NumberColumn("영업이익 증가율(%)", format="%.1f%%"),
+                        "당기순이익(억)": st.column_config.NumberColumn("당기순이익(억)", format="%,d"),
+                        "부채비율(%)": st.column_config.NumberColumn("부채비율(%)", format="%.1f%%"),
+                        "ROE(%)": st.column_config.NumberColumn("ROE(%)", format="%.1f%%"),
+                   },
+                  )
+
             else:
                 st.info("DART에 등록된 최근 5개년 사업보고서 재무데이터를 불러오지 못했습니다.")
         else:
