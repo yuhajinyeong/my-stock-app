@@ -1132,12 +1132,12 @@ def evaluate_rebound_signals(df):
     return signals, {"MACD": curr["MACD"], "MACD_Signal": curr["MACD_Signal"], "ADX": curr["ADX"], "Plus_DI": curr["Plus_DI"], "Minus_DI": curr["Minus_DI"], "Stoch_K": curr["Stoch_K"], "Stoch_D": curr["Stoch_D"], "RSI": curr["RSI"], "RSI_Signal": curr["RSI_Signal"], "Drawdown_20": curr["Drawdown_20"], "Low_3": curr["Low_3"], "Vol_Ratio5": curr["Vol_Ratio5"]}
 
 
-# --- 진입타점 마커 생성 ---
+# --- 진입타점 마커 생성 (전체 과거 구간 표시) ---
 def collect_entry_markers(
     df: pd.DataFrame,
     market_name: str = "KOSPI",
     index_dict: dict = None,
-    use_market_filter: bool = True,
+    use_market_filter: bool = False,
     vp_lookback: int = 120,
     cooldown_days: int = 5,
 ):
@@ -1152,7 +1152,7 @@ def collect_entry_markers(
     }
 
     last_idx = -999
-    start_idx = max(65, len(df) - 250)
+    start_idx = 65  # 65일차부터 끝까지 모든 과거 타점 표시
     for i in range(start_idx, len(df)):
         if i - last_idx < cooldown_days:
             continue
@@ -1329,8 +1329,14 @@ def render_mts_lightweight_chart(
         else:
             orgn_d.append({"time": t_str})
 
+    # 조정장 구간의 과거 타점도 모두 차트에 표시 (use_market_filter=False)
     markers = collect_entry_markers(
-        df, market_name=market_name, index_dict=index_dict, use_market_filter=True, vp_lookback=120, cooldown_days=5
+        df,
+        market_name=market_name,
+        index_dict=index_dict,
+        use_market_filter=False,
+        vp_lookback=120,
+        cooldown_days=5,
     ) if show_entry else []
 
     if show_ind_arrows:
@@ -1859,7 +1865,6 @@ def render_live_chart_section(
     stoch_smooth_k: int,
     stoch_d: int,
 ):
-    # 실시간 체결가를 오늘 캔들에 반영 -> 보조지표 실시간 재계산
     df_live, live_time = apply_live_price_to_df(ohlcv_df, code)
     tf_ohlcv = resample_ohlcv(df_live, timeframe)
     tf_df = add_technical_indicators(tf_ohlcv, params)
@@ -1882,13 +1887,14 @@ def render_live_chart_section(
     sk_v = f"{m_live['Stoch_K']:.1f}" if pd.notna(m_live.get("Stoch_K")) else "-"
     sd_v = f"{m_live['Stoch_D']:.1f}" if pd.notna(m_live.get("Stoch_D")) else "-"
     adx_v = f"{m_live['ADX']:.1f}" if pd.notna(m_live.get("ADX")) else "-"
+    hy_txt = "상장 전체" if history_years == 0 else f"{history_years}년"
 
     st.caption(
         f"📌 **현재 보조지표 요약 (실시간 반영):** "
         f"RSI({rsi_period}/{rsi_sig}) **{rsi_v}** | "
         f"스토캐({stoch_k},{stoch_smooth_k},{stoch_d}) %K **{sk_v}** / %D **{sd_v}** | "
         f"ADX **{adx_v}** | "
-        f"과거 반등 승률({history_years}년·5일) **{bt_stats['win_rate']:.1f}%**"
+        f"과거 반등 승률({hy_txt}·5일) **{bt_stats['win_rate']:.1f}%**"
     )
 
 
@@ -2073,7 +2079,12 @@ with st.sidebar:
 
     st.divider()
     st.header("⚙️ 차트 및 지표 설정")
-    history_years = st.selectbox("차트 과거 데이터 조회 기간", [1, 2, 3, 5], index=2, format_func=lambda x: f"최근 {x}년")
+    history_years = st.selectbox(
+        "차트 과거 데이터 조회 기간",
+        [1, 2, 3, 5, 0],
+        index=2,
+        format_func=lambda x: "상장 전체" if x == 0 else f"최근 {x}년",
+    )
     # 신한 MTS 기본 설정 반영: RSI(14)/Signal(6), 스토캐스틱(5,3,3)
     with st.expander("🔧 지표 수치 직접 변경", expanded=False):
         hma_period = st.number_input("HMA 기간", 3, 60, 9, 1)
@@ -2403,10 +2414,20 @@ if target:
     marcap = int(match["Marcap"].iloc[0]) // 100000000 if ("Marcap" in match.columns and pd.notna(match["Marcap"].iloc[0])) else 0
 
     start_kis_websocket(code)
-    start_day = (datetime.now() - timedelta(days=365 * history_years)).strftime("%Y-%m-%d")
-    ohlcv = fdr.DataReader(code, start_day)
-    if ohlcv.empty or len(ohlcv) < 5:
-        st.warning("충분한 시세 데이터를 불러오지 못했습니다.")
+    start_day_label = "상장 전체"
+    try:
+        if history_years == 0:
+            ohlcv = fdr.DataReader(code)  # 상장일부터 전체 조회
+        else:
+            start_day = (datetime.now() - timedelta(days=365 * history_years)).strftime("%Y-%m-%d")
+            start_day_label = start_day
+            ohlcv = fdr.DataReader(code, start_day)
+    except Exception as e:
+        st.error(f"시세 데이터 조회 오류 ({name} / {code}): {e}")
+        st.stop()
+
+    if ohlcv is None or ohlcv.empty:
+        st.warning(f"'{name} ({code})'의 시세 데이터가 0건으로 반환되었습니다. (조회 시작일: {start_day_label})")
         st.stop()
 
     df_daily_ind = add_technical_indicators(ohlcv, params)
