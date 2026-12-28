@@ -1610,7 +1610,7 @@ def render_mts_lightweight_chart(
             lineWidth: 1,
             lineStyle: 2,
             axisLabelVisible: true,
-            title: 'POC',
+            title: '',
           }});
         }}
 
