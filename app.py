@@ -88,7 +88,7 @@ ALL_CHART_OPTS = [
 ]
 DEFAULT_SETTINGS = {
     "favorites": ["삼성전자", "SK하이닉스"],
-    "positions": {},  # 예: {"005930": {"avg_price": 75000, "qty": 10}}
+    "positions": {},
     "history_years": 3,
     "entry_sensitivity": "보통",
     "show_opts": ALL_CHART_OPTS.copy(),
@@ -275,7 +275,71 @@ def fetch_kis_investor_df(code: str) -> pd.DataFrame:
     return pd.DataFrame()
 
 
-# --- [DART 최근 5개년 재무제표 조회] ---
+def calc_investor_avg_prices(inv_df: pd.DataFrame) -> dict:
+    """
+    KIS 투자자별 매매동향 기반 1주(5일)·1개월(22일)·3개월(65일) 외인/기관 추정 평균단가.
+    순매수 수량이 양수인 일자 기준 가중평균(추정치)을 계산합니다.
+    """
+    periods = [("1주(5일)", 5), ("1개월(22일)", 22), ("3개월(65일)", 65)]
+    if inv_df is None or inv_df.empty:
+        return {
+            "rows": [
+                {"기간": lbl, "외인 순매수(주)": None, "외인 추정 평균단가": None, "기관 순매수(주)": None, "기관 추정 평균단가": None, "반영일수": 0}
+                for lbl, _ in periods
+            ],
+            "available_days": 0,
+        }
+
+    d = inv_df.copy()
+    if "stck_bsop_date" in d.columns:
+        d = d.sort_values("stck_bsop_date", ascending=False).reset_index(drop=True)
+    d["close_num"] = pd.to_numeric(d.get("stck_clpr", 0), errors="coerce").fillna(0.0)
+    d["frgn_num"] = pd.to_numeric(d.get("frgn_ntby_qty", 0), errors="coerce").fillna(0.0)
+    d["orgn_num"] = pd.to_numeric(d.get("orgn_ntby_qty", 0), errors="coerce").fillna(0.0)
+
+    def _avg_buy(sub: pd.DataFrame, col: str):
+        buy_sub = sub[(sub[col] > 0) & (sub["close_num"] > 0)]
+        qty_sum = float(buy_sub[col].sum())
+        if qty_sum <= 0:
+            return None
+        return round_to_krx_tick(float((buy_sub["close_num"] * buy_sub[col]).sum()) / qty_sum)
+
+    rows = []
+    for lbl, n_days in periods:
+        sub = d.head(n_days)
+        rows.append({
+            "기간": lbl,
+            "외인 순매수(주)": int(sub["frgn_num"].sum()),
+            "외인 추정 평균단가": _avg_buy(sub, "frgn_num"),
+            "기관 순매수(주)": int(sub["orgn_num"].sum()),
+            "기관 추정 평균단가": _avg_buy(sub, "orgn_num"),
+            "반영일수": len(sub),
+        })
+    return {"rows": rows, "available_days": len(d)}
+
+
+# --- [DART 기업개요 & 최근 5개년 재무제표 조회] ---
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_dart_company_profile(code: str) -> dict:
+    if not dart:
+        return {}
+    try:
+        info = dart.company(code)
+        if not info:
+            return {}
+        return {
+            "corp_name": info.get("corp_name", ""),
+            "ceo_nm": info.get("ceo_nm", ""),
+            "induty_code": info.get("induty_code", ""),
+            "hm_url": info.get("hm_url", ""),
+            "adres": info.get("adres", ""),
+            "est_dt": info.get("est_dt", ""),
+            "acc_mt": info.get("acc_mt", ""),
+        }
+    except Exception:
+        return {}
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_dart_financial_history(code: str, years: int = 5) -> pd.DataFrame:
     if not dart:
@@ -285,11 +349,11 @@ def fetch_dart_financial_history(code: str, years: int = 5) -> pd.DataFrame:
     rows = []
     for y in range(current_year - 1, current_year - 1 - years, -1):
         try:
-            fs = dart.finstate(code, y, reprt_code="11011")  # 사업보고서
+            fs = dart.finstate(code, y, reprt_code="11011")
             if fs is None or fs.empty:
                 continue
             if "fs_div" in fs.columns:
-                cfs = fs[fs["fs_div"] == "CFS"]  # 연결재무제표 우선
+                cfs = fs[fs["fs_div"] == "CFS"]
                 fs = cfs if not cfs.empty else fs
 
             def get_amt(account_names, col="thstrm_amount"):
@@ -534,7 +598,7 @@ if "unified_mode_label" not in st.session_state:
 if "selected_target" not in st.session_state:
     st.session_state["selected_target"] = "삼성전자"
 if "current_page" not in st.session_state:
-    st.session_state["current_page"] = "home"  # "home" | "scanner" | "detail"
+    st.session_state["current_page"] = "home"
 
 
 def round_to_krx_tick(price):
@@ -772,7 +836,6 @@ def evaluate_entry_timing(
     stop_loss = round_to_krx_tick(close - atr * 2.0) if use_atr else round_to_krx_tick(float(df["Low"].iloc[-5:].min()) * 0.98)
     target_price = round_to_krx_tick(close * 1.06)
 
-    # 1) 눌림목
     is_uptrend = (close > ma20) and (close > ma60) and (ma20 >= ma20_prev) and (ma60 >= ma60_prev * 0.995)
     hma_turn_up = bool((not prev["HMA_Up"]) and curr["HMA_Up"]) if pd.notna(prev["HMA_Up"]) and pd.notna(curr["HMA_Up"]) else False
     near_support = (
@@ -800,7 +863,6 @@ def evaluate_entry_timing(
             stop_loss = round_to_krx_tick(min(ma20, float(df["Low"].iloc[-5:].min())) * 0.98)
             target_price = round_to_krx_tick(max(float(df["High"].iloc[-60:].max()), close * 1.09))
 
-    # 2) POC돌파
     poc_break = (prev_close <= poc_high) and (close > poc_high) and is_bull and (upper_wick <= body)
     macd_good = (
         pd.notna(curr["MACD"]) and pd.notna(prev["MACD"])
@@ -819,7 +881,6 @@ def evaluate_entry_timing(
             stop_loss = round_to_krx_tick(poc_price * 0.97)
             target_price = round_to_krx_tick(close * 1.12)
 
-    # 3) 낙폭반등
     dd_20 = float(curr["Drawdown_20"]) if pd.notna(curr["Drawdown_20"]) else 0.0
     bb_rebound = pd.notna(curr["BB_Lower"]) and pd.notna(prev["BB_Lower"]) and prev_close <= float(prev["BB_Lower"]) and close > float(curr["BB_Lower"])
     rsi_oversold_turn = (rsi <= 35) and (rsi > prev_rsi)
@@ -864,6 +925,62 @@ def evaluate_entry_timing(
         "disparity_20": round(disparity_20, 1),
         "vol_ratio": round(vol_ratio, 2),
         "reasons": " / ".join(reasons),
+    }
+
+
+# --- [차트 모양 기반 스캐너] ---
+def evaluate_chart_shape(df: pd.DataFrame) -> dict | None:
+    if df is None or len(df) < 40:
+        return None
+    d = df.copy()
+    close = d["Close"].astype(float)
+    open_p = d["Open"].astype(float)
+    high_p = d["High"].astype(float)
+    low_p = d["Low"].astype(float)
+    vol = d["Volume"].astype(float)
+
+    shapes = []
+    curr_c = float(close.iloc[-1])
+    curr_o = float(open_p.iloc[-1])
+    curr_h = float(high_p.iloc[-1])
+    curr_l = float(low_p.iloc[-1])
+    rng = max(1e-9, curr_h - curr_l)
+
+    # 1) 아랫꼬리 지지 캔들(해머/망치형)
+    lower_wick = min(curr_o, curr_c) - curr_l
+    if (lower_wick / rng) >= 0.5 and curr_c >= curr_o * 0.995:
+        shapes.append("아랫꼬리 지지")
+
+    # 2) 수렴형 박스 / VCP 축소
+    r_prev = (float(high_p.iloc[-25:-10].max()) - float(low_p.iloc[-25:-10].min())) / max(1.0, float(low_p.iloc[-25:-10].min()))
+    r_now = (float(high_p.iloc[-10:].max()) - float(low_p.iloc[-10:].min())) / max(1.0, float(low_p.iloc[-10:].min()))
+    if r_prev > 0.08 and r_now <= r_prev * 0.65 and curr_c >= float(high_p.iloc[-10:].max()) * 0.96:
+        shapes.append("수렴형 축소")
+
+    # 3) 이중바닥(W자) 리테스트
+    low_seg1 = float(low_p.iloc[-35:-15].min())
+    low_seg2 = float(low_p.iloc[-15:].min())
+    if low_seg1 > 0 and abs(low_seg2 - low_seg1) / low_seg1 <= 0.03 and curr_c > curr_o and curr_c > low_seg2 * 1.03:
+        shapes.append("이중바닥 리테스트")
+
+    # 4) 장대양봉 후 거래량 감소 소화(깃발형)
+    prev_body = float(close.iloc[-3]) - float(open_p.iloc[-3])
+    prev_open = float(open_p.iloc[-3])
+    if prev_open > 0 and (prev_body / prev_open) >= 0.07 and float(vol.iloc[-1]) < float(vol.iloc[-3]) * 0.45 and curr_c >= prev_open * 1.02:
+        shapes.append("기준봉 소화")
+
+    if not shapes:
+        return None
+
+    stop_loss = round_to_krx_tick(min(float(low_p.iloc[-5:].min()), curr_l) * 0.99)
+    target_price = round_to_krx_tick(max(float(high_p.iloc[-20:].max()), curr_c * 1.07))
+    risk = max(1.0, curr_c - stop_loss)
+    rr_ratio = round(max(0.0, target_price - curr_c) / risk, 2)
+    return {
+        "shapes": ", ".join(shapes),
+        "stop_loss": stop_loss,
+        "target_price": target_price,
+        "rr_ratio": rr_ratio,
     }
 
 
@@ -966,7 +1083,6 @@ def evaluate_base_candle_pullback(
     }
 
 
-# --- [2~3일 스윙 전용] 기준봉 눌림목 백테스팅 함수 ---
 def run_base_candle_backtest(
     df_ind: pd.DataFrame,
     market_name: str,
@@ -1272,7 +1388,6 @@ def calculate_stock_score(df: pd.DataFrame, investor_df: pd.DataFrame = None, pr
         elif recent_5_bull >= 3:
             score += 8
 
-    # Wilder 방식 RSI(14) — 증권사 표준
     delta = close.diff()
     gain = delta.where(delta > 0, 0).ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]
     loss = (-delta.where(delta < 0, 0)).ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]
@@ -1465,51 +1580,6 @@ def evaluate_vp_signal(df, lookback, bins, vol_mult):
     return {"poc_price": int(round(poc)), "dist_poc_pct": round(float(dist_from_poc), 1), "vol_ratio": round(float(vol_ratio), 2), "signals": signals, "vp": vp}
 
 
-def evaluate_short_swing(df, vol_mult=2.0, pullback_margin=0.03, vcp_max_range=0.12, strict_200ma=True):
-    min_len = 200 if strict_200ma else 60
-    if len(df) < min_len:
-        return None
-    d = df.copy()
-    d["MA5"] = d["Close"].rolling(5).mean()
-    d["MA10"] = d["Close"].rolling(10).mean()
-    d["MA20"] = d["Close"].rolling(20).mean()
-    d["MA50"] = d["Close"].rolling(50).mean()
-    d["MA200"] = d["Close"].rolling(200).mean()
-    d["VOL_MA20"] = d["Volume"].rolling(20).mean()
-    today, prev = d.iloc[-1], d.iloc[-2]
-    close = float(today["Close"])
-    if strict_200ma:
-        is_uptrend = close > today["MA20"] > today["MA50"] > today["MA200"]
-    else:
-        is_uptrend = close > today["MA20"] > today["MA50"]
-    if not is_uptrend:
-        return None
-    vol_ma20 = today["VOL_MA20"]
-    vol_ratio = (today["Volume"] / vol_ma20) if vol_ma20 > 0 else 0.0
-    prev_vol_ma20 = d["VOL_MA20"].iloc[-2]
-    recent_3d_max_vol_ratio = (d["Volume"].iloc[-4:-1].max() / prev_vol_ma20) if prev_vol_ma20 > 0 else 0.0
-    is_breakout_vol = vol_ratio >= vol_mult
-    is_pullback_vol = (recent_3d_max_vol_ratio >= vol_mult) and (today["Volume"] < prev["Volume"])
-    if not (is_breakout_vol or is_pullback_vol):
-        return None
-    patterns = []
-    if ((abs(close - today["MA5"]) / today["MA5"] <= pullback_margin) or (abs(close - today["MA10"]) / today["MA10"] <= pullback_margin)) and is_pullback_vol:
-        patterns.append("눌림목(5·10일선)")
-    recent_10 = d.iloc[-10:]
-    high_10, low_10 = recent_10["High"].max(), recent_10["Low"].min()
-    if (((high_10 - low_10) / low_10) if low_10 > 0 else 999) <= vcp_max_range and close >= high_10 * 0.96:
-        patterns.append("VCP/돌파임박")
-    if not patterns:
-        return None
-    stop_loss = float(d["Low"].iloc[-5:].min())
-    risk = close - stop_loss
-    if risk <= 0:
-        stop_loss = close * 0.96
-        risk = close - stop_loss
-    target_price = max(float(d["High"].iloc[-60:].max()), close * 1.08)
-    return {"patterns": ", ".join(patterns), "vol_ratio": round(float(vol_ratio), 2), "stop_loss": round_to_krx_tick(stop_loss), "risk_pct": round(float((risk / close) * 100), 1), "target_price": round_to_krx_tick(target_price), "rr_ratio": round((target_price - close) / risk, 2) if risk > 0 else 0.0}
-
-
 def add_technical_indicators(df, params):
     df = df.copy()
     close, high, low = df["Close"], df["High"], df["Low"]
@@ -1576,19 +1646,13 @@ def analyze_past_rebound_patterns(df, forward_days=5, target_pct=2.0):
         if flag and (i - last_i >= forward_days):
             signal_indices.append(i)
             last_i = i
-    d["Rebound_Success"] = False
-    d["Rebound_Fail"] = False
     returns, success_cnt = [], 0
     for i in signal_indices:
         if i + forward_days < len(d):
             ret = ((float(d["Close"].iloc[i + forward_days]) - float(d["Close"].iloc[i])) / float(d["Close"].iloc[i])) * 100
             returns.append(ret)
-            idx_label = d.index[i]
             if ret >= target_pct:
-                d.loc[idx_label, "Rebound_Success"] = True
                 success_cnt += 1
-            else:
-                d.loc[idx_label, "Rebound_Fail"] = True
     total_cnt = len(returns)
     return d, {"total_cnt": total_cnt, "success_cnt": success_cnt, "win_rate": round((success_cnt / total_cnt * 100) if total_cnt > 0 else 0.0, 1), "avg_ret": round(float(np.mean(returns)) if total_cnt > 0 else 0.0, 2), "forward_days": forward_days}
 
@@ -1627,7 +1691,6 @@ def evaluate_rebound_signals(df):
     return signals, {"MACD": curr["MACD"], "MACD_Signal": curr["MACD_Signal"], "ADX": curr["ADX"], "Plus_DI": curr["Plus_DI"], "Minus_DI": curr["Minus_DI"], "Stoch_K": curr["Stoch_K"], "Stoch_D": curr["Stoch_D"], "RSI": curr["RSI"], "RSI_Signal": curr["RSI_Signal"], "Drawdown_20": curr["Drawdown_20"], "Low_3": curr["Low_3"], "Vol_Ratio5": curr["Vol_Ratio5"]}
 
 
-# --- 진입타점 마커 생성 (기준봉눌림 + 기존 타점 병합 표시) ---
 def collect_entry_markers(
     df: pd.DataFrame,
     market_name: str = "KOSPI",
@@ -1684,7 +1747,6 @@ def collect_entry_markers(
     return markers
 
 
-# --- 보조지표 화살표 마커 생성 ---
 def collect_indicator_markers(df: pd.DataFrame):
     rsi_m, macd_m, stoch_m, adx_m = [], [], [], []
     if df is None or len(df) < 10:
@@ -1723,7 +1785,6 @@ def collect_indicator_markers(df: pd.DataFrame):
     return rsi_m, macd_m, stoch_m, adx_m
 
 
-# --- 메인 + 개별 ON/OFF 보조지표(RSI·MACD·스토캐스틱·ADX·수급) ---
 def render_mts_lightweight_chart(
     df: pd.DataFrame,
     market_name: str = "KOSPI",
@@ -2340,7 +2401,6 @@ def render_mts_lightweight_chart(
     components.html(html, height=total_height + 20, scrolling=False)
 
 
-# --- 차트 렌더링 함수 ---
 def render_live_chart_section(
     code: str,
     ohlcv_df: pd.DataFrame,
@@ -2394,7 +2454,6 @@ def render_live_chart_section(
     )
 
 
-# --- 3초마다 실시간 체결가를 합쳐서 장중 타점을 판정하는 Fragment ---
 @st.fragment(run_every=3)
 def render_live_signal_banner(code: str, ohlcv_df: pd.DataFrame, params: dict, market: str, index_dict: dict, sensitivity: str = "보통"):
     df_live, live_time = apply_live_price_to_df(ohlcv_df, code)
@@ -2426,7 +2485,6 @@ def render_live_signal_banner(code: str, ohlcv_df: pd.DataFrame, params: dict, m
         st.info(f"{prefix}현재 기준으로 실전 타점(기준봉눌림/눌림목/POC돌파/낙폭반등, 민감도:{sensitivity})이 포착되지 않았습니다.{mkt_note}")
 
 
-# --- 실시간 헤더 (WebSocket + KIS REST API 백업) ---
 @st.fragment(run_every=3)
 def render_live_header(code, name, market, marcap, fallback_close, fallback_diff, fallback_pct):
     mgr = get_kis_manager()
@@ -2466,7 +2524,6 @@ def render_live_header(code, name, market, marcap, fallback_close, fallback_diff
 # --- 화면 구성 ---
 st.title("📈 한국 주식 통합 분석기")
 
-# --- 맨 위 고정 네비게이션 버튼 ---
 nav1, nav2, nav3 = st.columns(3)
 with nav1:
     if st.button(
@@ -2535,7 +2592,7 @@ with st.sidebar:
             "🔥 100점 스코어링 스캐너 (수급+추세+모멘텀)",
             "반등 초입 스캐너 (지표 기반)",
             "매물대·거래량 돌파/지지 검색",
-            "3~5일 단기 스윙 검색",
+            "📐 차트 모양 기반 스캐너",
         ],
     )
 
@@ -2589,13 +2646,9 @@ with st.sidebar:
         run_unified_btn = st.button("매물대·거래량 검색 시작", type="primary", use_container_width=True)
 
     else:
-        sw_scan_count = st.slider("스캔 대상 (거래대금 상위)", 30, 150, 80, step=10, key="sw_scan_cnt")
-        sw_min_amount_eok = st.number_input("최소 거래대금 (억 원)", min_value=0, max_value=5000, value=500, step=5, key="sw_min_amt")
-        sw_vol_mult = st.slider("거래량 급증 배수 (20일 평균)", 1.2, 5.0, 2.0, step=0.1, key="sw_vol_mult")
-        sw_vcp_range = st.slider("10일 VCP 최대 변동폭 (%)", 5, 25, 12, step=1, key="sw_vcp_pct") / 100.0
-        sw_strict_200 = st.checkbox("200일선 포함 완전 정배열 적용", value=True, key="sw_strict_200")
-        sw_min_rr = st.checkbox("손익비 1:1.5 이상만 보기", value=False, key="sw_min_rr")
-        run_unified_btn = st.button("단기 스윙 검색 시작", type="primary", use_container_width=True)
+        sh_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 150, 80, step=10, key="sh_scan_cnt")
+        sh_min_amt_eok = st.number_input("최소 거래대금 (억 원)", min_value=0, max_value=5000, value=200, step=50, key="sh_min_amt")
+        run_unified_btn = st.button("차트 모양 스캔 시작", type="primary", use_container_width=True)
 
     st.divider()
     st.header("🔍 개별 종목 직접 분석")
@@ -2920,8 +2973,6 @@ if run_unified_btn:
         candidates = base_df.sort_values(by="Amount", ascending=False).head(sc_scan_count)
 
         kis_token_ok = get_kis_access_token() is not None
-        st.caption(f"🔎 1차 필터 통과 후보: **{len(candidates)}개** | KIS REST API 토큰: **{'연결됨' if kis_token_ok else '미연결(수급대체 로직 사용)'}**")
-
         start_sc_day = (datetime.now() - timedelta(days=380)).strftime("%Y-%m-%d")
         prog = st.progress(0, text="100점 스코어링 정밀 분석 중...")
         total = len(candidates)
@@ -2957,7 +3008,6 @@ if run_unified_btn:
 
         found = [x for x in all_scored if x["총점(100)"] >= sc_min_score]
         if not found and all_scored:
-            st.warning(f"{sc_min_score}점 이상 종목이 없어 점수 상위 10개 종목을 대신 표시합니다.")
             found = sorted(all_scored, key=lambda x: x["총점(100)"], reverse=True)[:10]
 
         st.session_state["unified_mode_label"] = "🔥 100점 스코어링"
@@ -3015,23 +3065,37 @@ if run_unified_btn:
         st.session_state["unified_results"] = pd.DataFrame(found).sort_values(by="거래량배수", ascending=False).reset_index(drop=True) if found else pd.DataFrame()
 
     else:
-        candidates = df_krx[df_krx["Amount"] >= sw_min_amount_eok * 1_0000_0000].sort_values(by="Amount", ascending=False).head(sw_scan_count)
-        start_sw_day = (datetime.now() - timedelta(days=340)).strftime("%Y-%m-%d")
-        prog = st.progress(0, text="단기 스윙 조건 스캔 중...")
+        base_df = df_krx.copy()
+        if "Amount" in base_df.columns:
+            base_df = base_df[base_df["Amount"] >= sh_min_amt_eok * 1_0000_0000]
+        base_df = base_df[~base_df["Name"].str.contains("스팩|ETN|ETF|리츠", na=False)]
+        candidates = base_df.sort_values(by="Amount", ascending=False).head(sh_scan_count)
+        start_sh_day = (datetime.now() - timedelta(days=120)).strftime("%Y-%m-%d")
+        prog = st.progress(0, text="차트 모양 기반 스캔 중...")
         total = len(candidates)
         for idx, (_, row) in enumerate(candidates.iterrows()):
             s_code, s_name = row["Code"], row["Name"]
+            chg_val = round(float(row[chg_col]), 2) if chg_col and pd.notna(row[chg_col]) else 0.0
             try:
-                s_ohlcv = fdr.DataReader(s_code, start_sw_day)
-                s_res = evaluate_short_swing(s_ohlcv, vol_mult=sw_vol_mult, pullback_margin=0.03, vcp_max_range=sw_vcp_range, strict_200ma=sw_strict_200)
-                if s_res and ((not sw_min_rr) or (s_res["rr_ratio"] >= 1.5)):
-                    found.append({"종목명": s_name, "코드": s_code, "현재가": int(s_ohlcv["Close"].iloc[-1]), "등락률(%)": round(float(row[chg_col]), 2) if chg_col and chg_col in row else 0.0, "거래대금(억)": round(float(row["Amount"]) / 1_0000_0000, 0), "거래량배수": s_res["vol_ratio"], "타점 패턴": s_res["patterns"], "기준손절가(5일저점)": s_res["stop_loss"], "손절폭(%)": f"-{s_res['risk_pct']}%", "목표가(60일고점/+8%)": s_res["target_price"], "손익비": s_res["rr_ratio"]})
+                s_ohlcv = fdr.DataReader(s_code, start_sh_day)
+                s_res = evaluate_chart_shape(s_ohlcv)
+                if s_res:
+                    found.append({
+                        "종목명": s_name,
+                        "코드": s_code,
+                        "차트 모양": s_res["shapes"],
+                        "현재가": int(s_ohlcv["Close"].iloc[-1]),
+                        "등락률(%)": chg_val,
+                        "손절가": s_res["stop_loss"],
+                        "1차목표가": s_res["target_price"],
+                        "손익비": s_res["rr_ratio"],
+                    })
             except Exception:
                 pass
-            prog.progress((idx + 1) / max(1, total), text=f"스윙 스캔 ({idx + 1}/{total}): {s_name}")
+            prog.progress((idx + 1) / max(1, total), text=f"차트 모양 스캔 ({idx + 1}/{total}): {s_name}")
         prog.empty()
-        st.session_state["unified_mode_label"] = "3~5일 단기 스윙"
-        st.session_state["unified_results"] = pd.DataFrame(found).sort_values(by=["손익비", "거래대금(억)"], ascending=[False, False]).reset_index(drop=True) if found else pd.DataFrame()
+        st.session_state["unified_mode_label"] = "📐 차트 모양 기반"
+        st.session_state["unified_results"] = pd.DataFrame(found).sort_values(by="손익비", ascending=False).reset_index(drop=True) if found else pd.DataFrame()
 
     st.session_state["current_page"] = "scanner"
     st.rerun()
@@ -3129,8 +3193,10 @@ elif st.session_state["current_page"] == "detail":
             st.error(f"'{target}' 종목을 찾을 수 없습니다. 정확한 종목명이나 6자리 코드를 입력해 주세요.")
             st.stop()
 
-        code, name, market = match["Code"].iloc[0], match["Name"].iloc[0], match["Market"].iloc[0]
-        marcap = int(match["Marcap"].iloc[0]) // 100000000 if ("Marcap" in match.columns and pd.notna(match["Marcap"].iloc[0])) else 0
+        row_meta = match.iloc[0]
+        code, name, market = row_meta["Code"], row_meta["Name"], row_meta["Market"]
+        marcap = int(row_meta["Marcap"]) // 100000000 if ("Marcap" in match.columns and pd.notna(row_meta["Marcap"])) else 0
+        sector_meta = str(row_meta.get("Sector", "") or row_meta.get("Dept", "") or "").strip()
 
         start_kis_websocket(code)
         start_day_label = "상장 전체"
@@ -3161,7 +3227,6 @@ elif st.session_state["current_page"] == "detail":
 
         render_live_header(code, name, market, marcap, last_close, chg_val, chg_pct)
 
-        # --- 즐겨찾기 추가/해제 토글 버튼 ---
         fav_list = saved_s.get("favorites", [])
         is_fav = name in fav_list
         if st.button("💔 즐겨찾기 해제" if is_fav else "⭐ 즐겨찾기에 추가", key=f"toggle_fav_{code}"):
@@ -3173,7 +3238,6 @@ elif st.session_state["current_page"] == "detail":
             save_user_settings(saved_s, uid)
             st.rerun()
 
-        # --- 내 매수 정보(평단가·수량) 입력 및 자동 저장 ---
         positions = saved_s.setdefault("positions", {})
         my_pos = positions.get(code, {"avg_price": 0, "qty": 0})
 
@@ -3309,6 +3373,23 @@ elif st.session_state["current_page"] == "detail":
                 ic2.metric("최근 5일 기관", f"{o5:+,}주")
                 ic3.metric("최근 5일 개인", f"{p5:+,}주")
 
+                st.markdown("##### 📐 기간별 외인·기관 추정 평균단가 (순매수 가중평균)")
+                avg_info = calc_investor_avg_prices(inv_df)
+                avg_df = pd.DataFrame(avg_info["rows"])
+                st.dataframe(
+                    avg_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "외인 순매수(주)": st.column_config.NumberColumn("외인 순매수(주)", format="%+,d"),
+                        "외인 추정 평균단가": st.column_config.NumberColumn("외인 추정 평균단가", format="%,d"),
+                        "기관 순매수(주)": st.column_config.NumberColumn("기관 순매수(주)", format="%+,d"),
+                        "기관 추정 평균단가": st.column_config.NumberColumn("기관 추정 평균단가", format="%,d"),
+                    },
+                )
+                if avg_info["available_days"] < 65:
+                    st.caption(f"※ KIS 일별 응답이 최근 {avg_info['available_days']}거래일치만 제공되어 3개월 구간은 보유 중인 데이터 범위로 집계되었습니다.")
+
                 cols_map = {
                     "stck_bsop_date": "일자",
                     "stck_clpr": "종가",
@@ -3327,6 +3408,31 @@ elif st.session_state["current_page"] == "detail":
 
         with tab3:
             st.subheader(f"📊 {name} ({code}) 기본적 분석 & 재무상태")
+
+            # --- 회사 개요 / 사업분야 / 영위사업내용 ---
+            profile = fetch_dart_company_profile(code)
+            sector_txt = sector_meta or (f"업종코드 {profile.get('induty_code')}" if profile.get("induty_code") else market)
+            ceo_txt = profile.get("ceo_nm") or "-"
+            est_dt = profile.get("est_dt") or ""
+            est_txt = f"{est_dt[:4]}-{est_dt[4:6]}-{est_dt[6:8]}" if len(est_dt) == 8 else "-"
+            home_url = profile.get("hm_url") or ""
+            if home_url and not home_url.startswith("http"):
+                home_url = f"https://{home_url}"
+
+            st.markdown("#### 🏢 회사 개요 및 영위사업")
+            c_info1, c_info2, c_info3 = st.columns(3)
+            c_info1.metric("사업분야 / 시장", f"{sector_txt} · {market}")
+            c_info2.metric("대표이사", ceo_txt)
+            c_info3.metric("설립일 / 결산월", f"{est_txt} / {profile.get('acc_mt') or '-'}월")
+            if profile.get("adres"):
+                st.caption(f"📍 본사 주소: {profile['adres']}")
+            if home_url:
+                st.caption(f"🌐 홈페이지: [{home_url}]({home_url})")
+            st.caption(
+                f"📝 **영위사업 요약:** {name}({code})은 {sector_txt} 영역에 속한 기업으로, "
+                f"하단 DART 사업보고서 재무제표와 공시 원문에서 세부 제품군 및 매출 구성을 확인할 수 있습니다."
+            )
+
             p_info_tab = fetch_kis_price_info(code) if (KIS_APP_KEY and KIS_APP_SECRET) else {}
             per = float(p_info_tab.get("per", 0) or 0)
             pbr = float(p_info_tab.get("pbr", 0) or 0)
@@ -3334,10 +3440,10 @@ elif st.session_state["current_page"] == "detail":
             bps = float(p_info_tab.get("bps", 0) or 0)
 
             fc1, fc2, fc3, fc4 = st.columns(4)
-            fc1.metric("PER (주가수익비율)", f"{per:.2f}배" if per > 0 else "-", help="주가를 1주당 순이익(EPS)으로 나눈 값. 보통 10배 이하 저평가 참고, 고성장주는 더 높을 수 있음.")
-            fc2.metric("PBR (주가순자산비율)", f"{pbr:.2f}배" if pbr > 0 else "-", help="주가를 1주당 순자산(BPS)으로 나눈 값. 1배 미만이면 회사 청산가치보다 주가가 싸다는 뜻.")
-            fc3.metric("EPS (주당순이익)", f"{eps:,.0f}원" if eps != 0 else "-", help="기업이 1년 동안 주식 1주당 얼마의 순이익을 벌었는지 나타내는 수치.")
-            fc4.metric("BPS (주당순자산)", f"{bps:,.0f}원" if bps > 0 else "-", help="회사가 가진 순자산(자본총계)을 주식 수로 나눈 값.")
+            fc1.metric("PER (주가수익비율)", f"{per:.2f}배" if per > 0 else "-", help="주가를 1주당 순이익(EPS)으로 나눈 값.")
+            fc2.metric("PBR (주가순자산비율)", f"{pbr:.2f}배" if pbr > 0 else "-", help="주가를 1주당 순자산(BPS)으로 나눈 값.")
+            fc3.metric("EPS (주당순이익)", f"{eps:,.0f}원" if eps != 0 else "-", help="기업이 1년 동안 주식 1주당 벌어들인 순이익.")
+            fc4.metric("BPS (주당순자산)", f"{bps:,.0f}원" if bps > 0 else "-", help="회사가 가진 순자산을 주식 수로 나눈 값.")
 
             fair_per10 = round_to_krx_tick(eps * 10) if eps > 0 else 0
             fair_graham = round_to_krx_tick((22.5 * eps * bps) ** 0.5) if (eps > 0 and bps > 0) else 0
@@ -3349,13 +3455,12 @@ elif st.session_state["current_page"] == "detail":
 
             with st.expander("📖 PER · PBR · EPS · BPS · ROE · 부채비율 쉬운 설명 보기", expanded=False):
                 st.markdown("""
-                * **PER (주가수익비율 = 주가 ÷ EPS):** 지금 주가가 **1년 벌어들인 이익의 몇 배**인가를 나타냅니다. 숫자가 낮을수록 이익 대비 주가가 저렴하다는 뜻이지만, 성장 산업은 기대감이 반영돼 높게 형성됩니다.
-                * **PBR (주가순자산비율 = 주가 ÷ BPS):** 회사가 가진 **순자산(자본) 대비 주가가 몇 배**인가입니다. **1배 미만**이면 장부상 순자산보다 주가가 싸게 거래 중이라는 뜻입니다.
-                * **EPS (주당순이익):** 주식 **1주가 1년 동안 번 순이익**입니다. 꾸준히 우상향하는 기업이 좋습니다.
-                * **BPS (주당순자산):** 회사가 지금 문을 닫고 모든 빚을 갚았을 때 **주식 1주에 돌아가는 자산**입니다.
-                * **ROE (자기자본이익률 = 순이익 ÷ 자본총계):** 내 돈(자본)을 굴려 **몇 %의 이익을 냈는지** 보여줍니다. 일반적으로 **10% 이상**이면 수익성이 양호하다고 봅니다.
-                * **부채비율 (부채총계 ÷ 자본총계):** 자기자본 대비 빚의 비율입니다. 일반적으로 **100% 이하**면 안정적, **200% 초과**면 주의 깊게 살펴봅니다.
-                * **영업이익 증가율:** 전년 대비 본업(영업)에서 번 돈이 얼마나 늘었는지 보여줍니다.
+                * **PER (주가수익비율 = 주가 ÷ EPS):** 지금 주가가 1년 벌어들인 이익의 몇 배인가를 나타냅니다.
+                * **PBR (주가순자산비율 = 주가 ÷ BPS):** 회사가 가진 순자산 대비 주가가 몇 배인가입니다.
+                * **EPS (주당순이익):** 주식 1주가 1년 동안 번 순이익입니다.
+                * **BPS (주당순자산):** 청산 시 주식 1주에 돌아가는 자산입니다.
+                * **ROE (자기자본이익률):** 자본 대비 이익률입니다.
+                * **부채비율:** 자기자본 대비 빚의 비율입니다.
                 """)
 
             st.markdown("#### 🧾 최근 5개년 재무제표 요약 (DART 사업보고서)")
