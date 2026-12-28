@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timedelta
+import hashlib
 import json
 import os
 import threading
@@ -24,7 +25,7 @@ except ImportError:
 
 # 1. 페이지 기본 설정 (모바일을 위해 사이드바 기본 접힘)
 st.set_page_config(
-    page_title="한국 주식 통합 분석기 (모바일 MTS + 2~3일 스윙 기준봉)",
+    page_title="한국 주식 통합 분석기 (모바일 MTS + Supabase 영구저장)",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -78,8 +79,48 @@ DEFAULT_SETTINGS = {
 }
 
 
-def load_user_settings() -> dict:
-    if os.path.exists(SETTINGS_PATH):
+def get_supabase_creds():
+    url = os.getenv("SUPABASE_URL")
+    key = os.getenv("SUPABASE_KEY")
+    try:
+        if not url and "SUPABASE_URL" in st.secrets:
+            url = st.secrets["SUPABASE_URL"]
+        if not key and "SUPABASE_KEY" in st.secrets:
+            key = st.secrets["SUPABASE_KEY"]
+    except Exception:
+        pass
+    return url, key
+
+
+def make_user_key(username: str, pin: str) -> str:
+    u = username.strip().lower()
+    if not u:
+        return "default"
+    h = hashlib.sha256(f"{u}:{pin.strip()}".encode("utf-8")).hexdigest()[:16]
+    return f"{u}:{h}"
+
+
+def load_user_settings(user_id: str = "default") -> dict:
+    url, key = get_supabase_creds()
+    if url and key:
+        try:
+            endpoint = f"{url.rstrip('/')}/rest/v1/user_settings"
+            headers = {
+                "apikey": key,
+                "Authorization": f"Bearer {key}",
+            }
+            params = {"user_id": f"eq.{user_id}", "select": "settings"}
+            res = requests.get(endpoint, headers=headers, params=params, timeout=5)
+            if res.status_code == 200:
+                rows = res.json()
+                if rows and isinstance(rows[0].get("settings"), dict):
+                    merged = DEFAULT_SETTINGS.copy()
+                    merged.update(rows[0]["settings"])
+                    return merged
+        except Exception:
+            pass
+    # 로컬 백업 (기본 사용자일 때만 fallback)
+    if user_id == "default" and os.path.exists(SETTINGS_PATH):
         try:
             with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
                 saved = json.load(f)
@@ -91,12 +132,32 @@ def load_user_settings() -> dict:
     return DEFAULT_SETTINGS.copy()
 
 
-def save_user_settings(settings: dict):
-    try:
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+def save_user_settings(settings: dict, user_id: str = "default"):
+    # 1) 로컬 백업 저장
+    if user_id == "default":
+        try:
+            with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump(settings, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+    # 2) Supabase 클라우드 영구 저장
+    url, key = get_supabase_creds()
+    if url and key:
+        try:
+            endpoint = f"{url.rstrip('/')}/rest/v1/user_settings"
+            headers = {
+                "apikey": key,
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "Prefer": "resolution=merge-duplicates",
+            }
+            payload = {
+                "user_id": user_id,
+                "settings": settings,
+            }
+            requests.post(endpoint, headers=headers, json=payload, timeout=5)
+        except Exception:
+            pass
 
 
 # --- [KIS WebSocket + REST 토큰 전역 저장소] ---
@@ -390,8 +451,12 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+if "user_id" not in st.session_state:
+    st.session_state["user_id"] = "default"
+if "user_label" not in st.session_state:
+    st.session_state["user_label"] = "기본(공용)"
 if "user_settings" not in st.session_state:
-    st.session_state["user_settings"] = load_user_settings()
+    st.session_state["user_settings"] = load_user_settings(st.session_state["user_id"])
 if "unified_results" not in st.session_state:
     st.session_state["unified_results"] = None
 if "unified_mode_label" not in st.session_state:
@@ -2267,9 +2332,35 @@ st.title("📈 한국 주식 통합 분석기")
 df_krx = get_krx_list()
 index_start = (datetime.now() - timedelta(days=365 * 3)).strftime("%Y-%m-%d")
 market_indices = get_market_index_data(index_start)
-saved_s = st.session_state["user_settings"]
 
 with st.sidebar:
+    st.header("👤 내 계정 (Supabase 영구 저장)")
+    sb_url, sb_key = get_supabase_creds()
+    if sb_url and sb_key:
+        st.caption(f"🟢 클라우드 연결됨 · 현재: **{st.session_state['user_label']}**")
+    else:
+        st.caption("⚪ Supabase 키 미설정 (임시/로컬 저장)")
+
+    with st.expander("아이디 전환 / 로그인", expanded=False):
+        in_uid = st.text_input("아이디(닉네임)", placeholder="예: hajin", key="login_uid")
+        in_pin = st.text_input("비밀번호(4자리 등)", type="password", placeholder="기억하기 쉬운 숫자", key="login_pin")
+        lc1, lc2 = st.columns(2)
+        with lc1:
+            if st.button("불러오기", use_container_width=True):
+                if in_uid.strip() and in_pin.strip():
+                    new_id = make_user_key(in_uid, in_pin)
+                    st.session_state["user_id"] = new_id
+                    st.session_state["user_label"] = in_uid.strip()
+                    st.session_state["user_settings"] = load_user_settings(new_id)
+                    st.rerun()
+        with lc2:
+            if st.button("기본으로", use_container_width=True):
+                st.session_state["user_id"] = "default"
+                st.session_state["user_label"] = "기본(공용)"
+                st.session_state["user_settings"] = load_user_settings("default")
+                st.rerun()
+
+    st.divider()
     st.header("🎯 통합 종목 스캐너")
     scan_mode = st.radio(
         "검색 전략 선택",
@@ -2395,6 +2486,9 @@ with st.sidebar:
                 st.session_state["selected_target"] = str(partial["Name"].iloc[0])
                 st.rerun()
 
+    saved_s = st.session_state["user_settings"]
+    uid = st.session_state["user_id"]
+
     st.divider()
     st.header("⚙️ 차트 및 지표 설정 (자동 저장)")
     sens_opts = ["느슨함", "보통", "엄격"]
@@ -2408,7 +2502,7 @@ with st.sidebar:
     )
     if entry_sensitivity != saved_s["entry_sensitivity"]:
         saved_s["entry_sensitivity"] = entry_sensitivity
-        save_user_settings(saved_s)
+        save_user_settings(saved_s, uid)
 
     hy_opts = [1, 2, 3, 5, 0]
     hy_idx = hy_opts.index(saved_s["history_years"]) if saved_s["history_years"] in hy_opts else 2
@@ -2420,7 +2514,7 @@ with st.sidebar:
     )
     if history_years != saved_s["history_years"]:
         saved_s["history_years"] = history_years
-        save_user_settings(saved_s)
+        save_user_settings(saved_s, uid)
 
     with st.expander("🔧 지표 수치 직접 변경", expanded=False):
         hma_period = st.number_input("HMA 기간", 3, 60, 9, 1)
@@ -2443,18 +2537,21 @@ with st.sidebar:
         "stoch_d": int(stoch_d), "rsi_period": int(rsi_period), "rsi_sig": int(rsi_sig),
     }
 
+saved_s = st.session_state["user_settings"]
+uid = st.session_state["user_id"]
+
 kp_ok = is_market_bullish("KOSPI", market_indices)
 kq_ok = is_market_bullish("KOSDAQ", market_indices)
 st.caption(
     f"🧭 **현재 시장 지수(20일선):** "
     f"KOSPI {'🟢 상승장' if kp_ok else '🔴 조정장'} | "
-    f"KOSDAQ {'🟢 상승장' if kq_ok else '🔴 조정장'}"
+    f"KOSDAQ {'🟢 상승장' if kq_ok else '🔴 조정장'} | "
+    f"👤 계정: **{st.session_state['user_label']}**"
 )
 
 # --- 메인 화면: 즐겨찾기 & 거래대금 상위 15종목 ---
 st.markdown("### ⭐ 내 즐겨찾기")
 fav_list = saved_s.get("favorites", [])
-positions_map = saved_s.get("positions", {})
 if fav_list:
     fav_cols = st.columns(min(6, max(1, len(fav_list))))
     for i, f_name in enumerate(fav_list):
@@ -2881,7 +2978,7 @@ if target:
         else:
             fav_list.append(name)
         saved_s["favorites"] = fav_list
-        save_user_settings(saved_s)
+        save_user_settings(saved_s, uid)
         st.rerun()
 
     # --- 내 매수 정보(평단가·수량) 입력 및 자동 저장 ---
@@ -2902,7 +2999,7 @@ if target:
                 else:
                     positions.pop(code, None)
                 saved_s["positions"] = positions
-                save_user_settings(saved_s)
+                save_user_settings(saved_s, uid)
                 st.rerun()
 
     dd_txt = f"{m['Drawdown_20']:.1f}%" if pd.notna(m.get("Drawdown_20")) else "-"
@@ -2951,12 +3048,12 @@ if target:
             timeframe = st.radio("봉 주기", tf_opts, index=tf_idx, horizontal=True, label_visibility="collapsed")
             if timeframe != saved_s["timeframe"]:
                 saved_s["timeframe"] = timeframe
-                save_user_settings(saved_s)
+                save_user_settings(saved_s, uid)
         with ctrl2:
             period_label = st.radio("표시 기간", pl_opts, index=pl_idx, horizontal=True, label_visibility="collapsed")
             if period_label != saved_s["period_label"]:
                 saved_s["period_label"] = period_label
-                save_user_settings(saved_s)
+                save_user_settings(saved_s, uid)
         with ctrl3:
             if st.button("🔄 차트 최신가 반영", use_container_width=True):
                 st.rerun()
@@ -2970,7 +3067,7 @@ if target:
         )
         if show_opts != saved_s.get("show_opts"):
             saved_s["show_opts"] = show_opts
-            save_user_settings(saved_s)
+            save_user_settings(saved_s, uid)
 
         tf_len = len(resample_ohlcv(ohlcv, timeframe))
         period_bars = (
