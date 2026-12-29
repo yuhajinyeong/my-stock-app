@@ -25,7 +25,7 @@ except ImportError:
 
 # 1. 페이지 기본 설정 (모바일을 위해 사이드바 기본 접힘)
 st.set_page_config(
-    page_title="택스분석기 (모바일 MTS + Supabase 영구저장)",
+    page_title="한국 주식 통합 분석기 (모바일 MTS + Supabase 영구저장)",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -528,6 +528,21 @@ def apply_live_price_to_df(df: pd.DataFrame, code: str) -> tuple[pd.DataFrame, s
         )
         d = pd.concat([d, new_row])
     return d, live["time"]
+
+
+def hide_fixed_stock_bar():
+    components.html(
+        """
+        <script>
+        (function() {
+            const doc = window.parent ? window.parent.document : document;
+            const bar = doc.getElementById("mts-fixed-stock-bar");
+            if (bar) bar.style.display = "none";
+        })();
+        </script>
+        """,
+        height=0,
+    )
 
 
 # 화이트 모드 + 모바일 반응형 CSS + 종목 헤더 상단 고정
@@ -2533,32 +2548,98 @@ def render_live_header(code, name, market, marcap, fallback_close, fallback_diff
 
     if live and (now_ts - live.get("ts", 0) < 5):
         price, diff, rate = live["price"], live["diff"], live["rate"]
-        status_badge = f"<span style='font-size:12px; background:#dcfce7; color:#15803d; padding:2px 8px; border-radius:999px; font-weight:700;'>● KIS 실시간 ({live['time']})</span>"
+        status_txt = f"KIS 실시간 ({live['time']})"
+        badge_bg, badge_fg = "#dcfce7", "#15803d"
     else:
         p_info = fetch_kis_price_info(code) if (KIS_APP_KEY and KIS_APP_SECRET) else {}
         if p_info and p_info.get("stck_prpr"):
             price = int(p_info["stck_prpr"])
             diff = int(p_info.get("prdy_vrss", 0))
             rate = float(p_info.get("prdy_ctrt", 0.0))
-            status_badge = "<span style='font-size:12px; background:#e0f2fe; color:#0369a1; padding:2px 8px; border-radius:999px; font-weight:700;'>● KIS REST 시세</span>"
+            status_txt = "KIS REST 시세"
+            badge_bg, badge_fg = "#e0f2fe", "#0369a1"
         else:
             price, diff, rate = fallback_close, fallback_diff, fallback_pct
             if not (KIS_APP_KEY and KIS_APP_SECRET):
-                status_badge = "<span style='font-size:12px; background:#fef3c7; color:#b45309; padding:2px 8px; border-radius:999px;'>KIS API 키 미설정 (종가 기준)</span>"
+                status_txt = "종가 기준"
+                badge_bg, badge_fg = "#fef3c7", "#b45309"
             else:
-                status_badge = "<span style='font-size:12px; background:#f1f5f9; color:#475569; padding:2px 8px; border-radius:999px;'>○ 종가 기준 (재연결 대기)</span>"
+                status_txt = "재연결 대기"
+                badge_bg, badge_fg = "#f1f5f9", "#475569"
 
     chg_color = "#e53935" if diff > 0 else ("#1e88e5" if diff < 0 else "#424242")
     chg_sign = "▲" if diff > 0 else ("▼" if diff < 0 else "-")
-    st.markdown(f"""
-    <div class="mts-sticky-stock-header" style="display:flex; align-items:baseline; gap:10px; padding:6px 4px 8px 4px; border-bottom:2px solid #e8edf2; margin-bottom:10px; flex-wrap:wrap;">
-        <span style="font-size:24px; font-weight:800; color:#111827;">{name}</span>
-        <span style="font-size:13px; color:#6b7280;">{code} · {market} · 시총 {marcap:,}억</span>
-        {status_badge}
-        <span style="font-size:22px; font-weight:800; color:{chg_color}; margin-left:auto;">{price:,}원</span>
-        <span style="font-size:14px; font-weight:700; color:{chg_color};">{chg_sign} {abs(diff):,} ({rate:+.2f}%)</span>
-    </div>
-    """, unsafe_allow_html=True)
+
+    st.markdown(
+        f"""
+        <div class="mts-sticky-stock-header" style="display:flex; align-items:baseline; gap:10px; padding:6px 4px 8px 4px; border-bottom:2px solid #e8edf2; margin-bottom:10px; flex-wrap:wrap;">
+            <span style="font-size:24px; font-weight:800; color:#111827;">{name}</span>
+            <span style="font-size:13px; color:#6b7280;">{code} · {market} · 시총 {marcap:,}억</span>
+            <span style='font-size:12px; background:{badge_bg}; color:{badge_fg}; padding:2px 8px; border-radius:999px; font-weight:700;'>● {status_txt}</span>
+            <span style="font-size:22px; font-weight:800; color:{chg_color}; margin-left:auto;">{price:,}원</span>
+            <span style="font-size:14px; font-weight:700; color:{chg_color};">{chg_sign} {abs(diff):,} ({rate:+.2f}%)</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    payload = json.dumps({
+        "code": str(code),
+        "name": str(name),
+        "price": f"{price:,}원",
+        "chg": f"{chg_sign} {abs(diff):,} ({rate:+.2f}%)",
+        "color": chg_color,
+        "badge": status_txt,
+        "badgeBg": badge_bg,
+        "badgeFg": badge_fg,
+    }, ensure_ascii=False)
+
+    components.html(
+        f"""
+        <script>
+        (function() {{
+            const data = {payload};
+            const doc = window.parent ? window.parent.document : document;
+            const id = "mts-fixed-stock-bar";
+            let bar = doc.getElementById(id);
+            if (!bar) {{
+                bar = doc.createElement("div");
+                bar.id = id;
+                bar.style.cssText = [
+                    "position:fixed", "top:46px", "left:0", "right:0", "z-index:99990",
+                    "display:none", "align-items:center", "gap:8px", "padding:7px 12px",
+                    "background:rgba(255,255,255,0.97)", "backdrop-filter:blur(6px)",
+                    "border-bottom:1px solid #cbd5e1", "box-shadow:0 3px 10px rgba(15,23,42,0.10)",
+                    "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif", "font-size:13px"
+                ].join(";");
+                doc.body.appendChild(bar);
+            }}
+            bar.dataset.code = data.code;
+            bar.innerHTML =
+                '<span style="font-weight:800;font-size:15px;color:#111827;">' + data.name + '</span>' +
+                '<span style="font-size:11px;color:#64748b;">' + data.code + '</span>' +
+                '<span style="font-size:10px;padding:1px 6px;border-radius:999px;font-weight:700;background:' + data.badgeBg + ';color:' + data.badgeFg + ';">' + data.badge + '</span>' +
+                '<span style="margin-left:auto;font-weight:800;font-size:15px;color:' + data.color + ';">' + data.price + '</span>' +
+                '<span style="font-weight:700;font-size:11px;color:' + data.color + ';">' + data.chg + '</span>';
+
+            function syncVisibility() {{
+                const target = doc.querySelector(".mts-sticky-stock-header");
+                if (!target) {{ bar.style.display = "none"; return; }}
+                const rect = target.getBoundingClientRect();
+                bar.style.display = (rect.bottom < 56 && rect.height > 0) ? "flex" : "none";
+            }}
+
+            if (!window.parent.__mtsFixedScrollBound) {{
+                window.parent.__mtsFixedScrollBound = true;
+                window.parent.addEventListener("scroll", syncVisibility, {{ passive: true }});
+                doc.addEventListener("scroll", syncVisibility, true);
+            }}
+            setTimeout(syncVisibility, 50);
+        }})();
+        </script>
+        """,
+        height=0,
+    )
 
 
 # --- 화면 구성 ---
@@ -3142,6 +3223,7 @@ if run_unified_btn:
 
 # ==================== [1] 홈 화면 ====================
 if st.session_state["current_page"] == "home":
+    hide_fixed_stock_bar()
     st.markdown("### ⭐ 내 즐겨찾기")
     fav_list = saved_s.get("favorites", [])
     if fav_list:
@@ -3209,6 +3291,7 @@ if st.session_state["current_page"] == "home":
 # ==================== [2] 스캐너 결과 화면 (표 유지 + 하단 상세 표시) ====================
 elif st.session_state["current_page"] == "scanner":
     if st.session_state["unified_results"] is None:
+        hide_fixed_stock_bar()
         st.info("왼쪽 사이드바(≫)에서 스캐너 전략을 선택하고 검색 버튼을 눌러주세요.")
     else:
         u_df = st.session_state["unified_results"]
@@ -3231,6 +3314,7 @@ elif st.session_state["current_page"] == "scanner":
                     st.rerun()
             st.divider()
         else:
+            hide_fixed_stock_bar()
             st.info(f"[{u_label}] 조건에 맞는 종목이 없습니다. 왼쪽 사이드바에서 조건을 완화해 보세요.")
 
 # ==================== [3] 개별 종목 상세 화면 (단독 + 스캐너 하단 공용) ====================
