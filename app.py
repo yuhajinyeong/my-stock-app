@@ -81,6 +81,7 @@ ALL_CHART_OPTS = [
     "진입타점 마커",
     "매도타점 마커",
     "보조지표 화살표",
+    "정보창 툴팁",
     "RSI",
     "MACD",
     "스토캐스틱",
@@ -529,12 +530,22 @@ def apply_live_price_to_df(df: pd.DataFrame, code: str) -> tuple[pd.DataFrame, s
     return d, live["time"]
 
 
-# 화이트 모드 + 모바일 반응형 CSS
+# 화이트 모드 + 모바일 반응형 CSS + 종목 헤더 상단 고정
 st.markdown(
     """
 <style>
+    .stApp, section.main, [data-testid="stAppViewContainer"], [data-testid="stVerticalBlock"] {
+        overflow: visible !important;
+    }
     .stApp { background-color: #ffffff; color: #1a1f27; }
     [data-testid="stSidebar"] { background-color: #f7f9fc; }
+    .mts-sticky-stock-header {
+        position: sticky;
+        top: 46px;
+        z-index: 990;
+        background-color: #ffffff;
+        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+    }
     div[data-testid="stMetric"] {
         background-color: #f8fafc;
         border: 1px solid #e5e9f0;
@@ -570,6 +581,7 @@ st.markdown(
             padding-left: 0.5rem !important;
             padding-right: 0.5rem !important;
         }
+        .mts-sticky-stock-header { top: 42px; }
         h1 { font-size: 1.3rem !important; }
         div[data-testid="stMetric"] { padding: 6px 8px !important; }
         div[data-testid="stMetricLabel"] p { font-size: 11px !important; }
@@ -959,10 +971,7 @@ def evaluate_chart_shape(df: pd.DataFrame) -> dict | None:
     }
 
 
-def evaluate_base_candle_pullback(
-    df: pd.DataFrame,
-    sensitivity: str = "보통",
-) -> dict | None:
+def evaluate_base_candle_pullback(df: pd.DataFrame, sensitivity: str = "보통") -> dict | None:
     if df is None or len(df) < 30:
         return None
 
@@ -1823,6 +1832,7 @@ def render_mts_lightweight_chart(
     show_entry = "진입타점 마커" in show_opts
     show_sell = "매도타점 마커" in show_opts
     show_ind_arrows = "보조지표 화살표" in show_opts
+    show_tooltip = "정보창 툴팁" in show_opts
 
     show_rsi = "RSI" in show_opts
     show_macd = "MACD" in show_opts
@@ -2050,6 +2060,7 @@ def render_mts_lightweight_chart(
         const stochMarkers = {json.dumps(stoch_markers)};
         const adxMarkers = {json.dumps(adx_markers)};
         const showVP = {'true' if show_vp else 'false'};
+        const showTooltip = {'true' if show_tooltip else 'false'};
         const showRsi = {'true' if show_rsi else 'false'};
         const showMacd = {'true' if show_macd else 'false'};
         const showStoch = {'true' if show_stoch else 'false'};
@@ -2305,7 +2316,7 @@ def render_mts_lightweight_chart(
         }}
 
         function updateTooltip(tStr, pointX) {{
-          if (!tStr) {{ ttEl.style.display = 'none'; return; }}
+          if (!showTooltip || !tStr) {{ ttEl.style.display = 'none'; return; }}
           const idx = candles.findIndex((x) => x.time === tStr);
           if (idx < 0) return;
           const c = candles[idx];
@@ -2540,7 +2551,7 @@ def render_live_header(code, name, market, marcap, fallback_close, fallback_diff
     chg_color = "#e53935" if diff > 0 else ("#1e88e5" if diff < 0 else "#424242")
     chg_sign = "▲" if diff > 0 else ("▼" if diff < 0 else "-")
     st.markdown(f"""
-    <div style="display:flex; align-items:baseline; gap:10px; padding:4px 0 8px 0; border-bottom:2px solid #e8edf2; margin-bottom:10px; flex-wrap:wrap;">
+    <div class="mts-sticky-stock-header" style="display:flex; align-items:baseline; gap:10px; padding:6px 4px 8px 4px; border-bottom:2px solid #e8edf2; margin-bottom:10px; flex-wrap:wrap;">
         <span style="font-size:24px; font-weight:800; color:#111827;">{name}</span>
         <span style="font-size:13px; color:#6b7280;">{code} · {market} · 시총 {marcap:,}억</span>
         {status_badge}
@@ -3350,17 +3361,17 @@ if st.session_state["current_page"] == "detail" or (
 
             ctrl1, ctrl2, ctrl3 = st.columns([0.9, 1.8, 0.9])
             with ctrl1:
-                timeframe = st.radio("봉 주기", tf_opts, index=tf_idx, horizontal=True, label_visibility="collapsed")
+                timeframe = st.radio("봉 주기", tf_opts, index=tf_idx, horizontal=True, label_visibility="collapsed", key=f"tf_{code}")
                 if timeframe != saved_s["timeframe"]:
                     saved_s["timeframe"] = timeframe
                     save_user_settings(saved_s, uid)
             with ctrl2:
-                period_label = st.radio("표시 기간", pl_opts, index=pl_idx, horizontal=True, label_visibility="collapsed")
+                period_label = st.radio("표시 기간", pl_opts, index=pl_idx, horizontal=True, label_visibility="collapsed", key=f"pl_{code}")
                 if period_label != saved_s["period_label"]:
                     saved_s["period_label"] = period_label
                     save_user_settings(saved_s, uid)
             with ctrl3:
-                if st.button("🔄 차트 최신가 반영", use_container_width=True):
+                if st.button("🔄 차트 최신가 반영", use_container_width=True, key=f"ref_{code}"):
                     st.rerun()
 
             saved_opts = [o for o in saved_s.get("show_opts", ALL_CHART_OPTS) if o in ALL_CHART_OPTS]
@@ -3369,6 +3380,7 @@ if st.session_state["current_page"] == "detail" or (
                 ALL_CHART_OPTS,
                 default=saved_opts if saved_opts else ALL_CHART_OPTS,
                 label_visibility="collapsed",
+                key=f"opts_{code}",
             )
             if show_opts != saved_s.get("show_opts"):
                 saved_s["show_opts"] = show_opts
@@ -3583,9 +3595,9 @@ if st.session_state["current_page"] == "detail" or (
             st.caption("※ t일 종가로 점수를 계산하고, t+1일 시가에 매수하며 거래비용(0.25%)을 차감합니다.")
             bt_c1, bt_c2 = st.columns(2)
             with bt_c1:
-                bt_thresh = st.slider("진입 기준 점수", 35, 80, 50, step=5, key="bt_thresh")
+                bt_thresh = st.slider("진입 기준 점수", 35, 80, 50, step=5, key=f"bt_thresh_{code}")
             with bt_c2:
-                bt_hold = st.selectbox("최대 보유 기간(거래일)", [5, 10, 20], index=1, format_func=lambda x: f"{x}거래일", key="bt_hold")
+                bt_hold = st.selectbox("최대 보유 기간(거래일)", [5, 10, 20], index=1, format_func=lambda x: f"{x}거래일", key=f"bt_hold_{code}")
 
             trades, bt_sum = run_100pt_backtest(ohlcv, score_threshold=bt_thresh, hold_days=bt_hold)
             if "message" in bt_sum:
@@ -3605,21 +3617,21 @@ if st.session_state["current_page"] == "detail" or (
 
             opt1, opt2, opt3 = st.columns(3)
             with opt1:
-                eb_use_mkt = st.checkbox("① 지수 20일선 상승장 필터", value=True, key="eb_use_mkt")
+                eb_use_mkt = st.checkbox("① 지수 20일선 상승장 필터", value=True, key=f"eb_use_mkt_{code}")
             with opt2:
-                eb_use_atr = st.checkbox("② ATR 변동성 손절/목표가", value=True, key="eb_use_atr")
+                eb_use_atr = st.checkbox("② ATR 변동성 손절/목표가", value=True, key=f"eb_use_atr_{code}")
             with opt3:
-                eb_use_ptp = st.checkbox("③ +5% 절반익절 + 본전보호", value=True, key="eb_use_ptp")
+                eb_use_ptp = st.checkbox("③ +5% 절반익절 + 본전보호", value=True, key=f"eb_use_ptp_{code}")
 
             eb1, eb2, eb3, eb4 = st.columns([1.4, 1.0, 1.0, 1.0])
             with eb1:
-                eb_types = st.multiselect("테스트할 타점", ["눌림목", "POC돌파", "낙폭반등"], default=["눌림목", "POC돌파", "낙폭반등"], key="eb_types")
+                eb_types = st.multiselect("테스트할 타점", ["눌림목", "POC돌파", "낙폭반등"], default=["눌림목", "POC돌파", "낙폭반등"], key=f"eb_types_{code}")
             with eb2:
-                eb_lookback = st.selectbox("테스트 기간", [125, 250, 500], index=1, format_func=lambda x: f"최근 {x}거래일", key="eb_lookback")
+                eb_lookback = st.selectbox("테스트 기간", [125, 250, 500], index=1, format_func=lambda x: f"최근 {x}거래일", key=f"eb_lookback_{code}")
             with eb3:
-                eb_hold = st.selectbox("최대 보유일", [5, 10, 20], index=1, format_func=lambda x: f"{x}거래일", key="eb_hold")
+                eb_hold = st.selectbox("최대 보유일", [5, 10, 20], index=1, format_func=lambda x: f"{x}거래일", key=f"eb_hold_{code}")
             with eb4:
-                eb_min_rr = st.slider("최소 손익비", 0.5, 3.0, 1.0, step=0.1, key="eb_min_rr")
+                eb_min_rr = st.slider("최소 손익비", 0.5, 3.0, 1.0, step=0.1, key=f"eb_min_rr_{code}")
 
             et_trades, et_sum, et_by_type = run_entry_timing_backtest(
                 df_daily_ind,
@@ -3657,11 +3669,11 @@ if st.session_state["current_page"] == "detail" or (
 
             bc_c1, bc_c2, bc_c3 = st.columns(3)
             with bc_c1:
-                bc_bt_lookback = st.selectbox("테스트 기간", [125, 250, 500], index=1, format_func=lambda x: f"최근 {x}거래일", key="bc_bt_lb")
+                bc_bt_lookback = st.selectbox("테스트 기간", [125, 250, 500], index=1, format_func=lambda x: f"최근 {x}거래일", key=f"bc_bt_lb_{code}")
             with bc_c2:
-                bc_bt_hold = st.selectbox("최대 보유일", [2, 3, 5], index=1, format_func=lambda x: f"{x}거래일", key="bc_bt_hold")
+                bc_bt_hold = st.selectbox("최대 보유일", [2, 3, 5], index=1, format_func=lambda x: f"{x}거래일", key=f"bc_bt_hold_{code}")
             with bc_c3:
-                bc_bt_mkt = st.checkbox("지수 20일선 상승장 필터", value=True, key="bc_bt_mkt")
+                bc_bt_mkt = st.checkbox("지수 20일선 상승장 필터", value=True, key=f"bc_bt_mkt_{code}")
 
             bc_trades, bc_sum = run_base_candle_backtest(
                 df_daily_ind,
