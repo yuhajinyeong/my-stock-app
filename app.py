@@ -3195,7 +3195,7 @@ if st.session_state["current_page"] == "home":
     else:
         st.info("거래대금 데이터를 불러오지 못했습니다.")
 
-# ==================== [2] 스캐너 결과 화면 ====================
+# ==================== [2] 스캐너 결과 화면 (표 유지 + 하단 상세 표시) ====================
 elif st.session_state["current_page"] == "scanner":
     if st.session_state["unified_results"] is None:
         st.info("왼쪽 사이드바(≫)에서 스캐너 전략을 선택하고 검색 버튼을 눌러주세요.")
@@ -3204,7 +3204,7 @@ elif st.session_state["current_page"] == "scanner":
         u_label = st.session_state["unified_mode_label"]
         st.subheader(f"📋 [{u_label}] 검색 결과 (총 {len(u_df)}개)")
         if not u_df.empty:
-            st.caption("행을 클릭하면 해당 종목의 상세 분석 및 차트 화면으로 이동합니다.")
+            st.caption("행을 클릭하면 스캔 결과를 유지한 채 바로 아래에 해당 종목 상세 분석이 표시됩니다.")
             u_event = st.dataframe(
                 u_df,
                 use_container_width=True,
@@ -3215,14 +3215,19 @@ elif st.session_state["current_page"] == "scanner":
             )
             if u_event.selection.rows:
                 clicked_name = u_df.iloc[u_event.selection.rows[0]]["종목명"]
-                st.session_state["selected_target"] = clicked_name
-                st.session_state["current_page"] = "detail"
-                st.rerun()
+                if st.session_state["selected_target"] != clicked_name:
+                    st.session_state["selected_target"] = clicked_name
+                    st.rerun()
+            st.divider()
         else:
             st.info(f"[{u_label}] 조건에 맞는 종목이 없습니다. 왼쪽 사이드바에서 조건을 완화해 보세요.")
 
-# ==================== [3] 개별 종목 상세 화면 ====================
-elif st.session_state["current_page"] == "detail":
+# ==================== [3] 개별 종목 상세 화면 (단독 + 스캐너 하단 공용) ====================
+if st.session_state["current_page"] == "detail" or (
+    st.session_state["current_page"] == "scanner"
+    and st.session_state["unified_results"] is not None
+    and not st.session_state["unified_results"].empty
+):
     target = st.session_state["selected_target"]
     if target:
         t_str = str(target).strip()
