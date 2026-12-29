@@ -276,6 +276,24 @@ def fetch_kis_investor_df(code: str) -> pd.DataFrame:
     return pd.DataFrame()
 
 
+def round_to_krx_tick(price):
+    if price < 2000:
+        tick = 1
+    elif price < 5000:
+        tick = 5
+    elif price < 20000:
+        tick = 10
+    elif price < 50000:
+        tick = 50
+    elif price < 200000:
+        tick = 100
+    elif price < 500000:
+        tick = 500
+    else:
+        tick = 1000
+    return int(round(price / tick) * tick)
+
+
 def calc_investor_avg_prices(inv_df: pd.DataFrame) -> dict:
     periods = [("1주(5일)", 5), ("1개월(22일)", 22), ("3개월(65일)", 65)]
     if inv_df is None or inv_df.empty:
@@ -594,24 +612,6 @@ if "selected_target" not in st.session_state:
     st.session_state["selected_target"] = "삼성전자"
 if "current_page" not in st.session_state:
     st.session_state["current_page"] = "home"
-
-
-def round_to_krx_tick(price):
-    if price < 2000:
-        tick = 1
-    elif price < 5000:
-        tick = 5
-    elif price < 20000:
-        tick = 10
-    elif price < 50000:
-        tick = 50
-    elif price < 200000:
-        tick = 100
-    elif price < 500000:
-        tick = 500
-    else:
-        tick = 1000
-    return int(round(price / tick) * tick)
 
 
 def calc_dynamic_price_levels(df: pd.DataFrame, vp_lookback: int = 120) -> dict:
@@ -2550,1130 +2550,369 @@ def render_live_header(code, name, market, marcap, fallback_close, fallback_diff
     """, unsafe_allow_html=True)
 
 
-# --- 화면 구성 ---
-st.title("📈 한국 주식 통합 분석기")
-
-nav1, nav2, nav3 = st.columns(3)
-with nav1:
-    if st.button(
-        "🏠 홈",
-        type="primary" if st.session_state["current_page"] == "home" else "secondary",
-        use_container_width=True,
-    ):
-        st.session_state["current_page"] = "home"
-        st.rerun()
-with nav2:
-    if st.button(
-        "📋 스캐너 결과",
-        type="primary" if st.session_state["current_page"] == "scanner" else "secondary",
-        use_container_width=True,
-    ):
-        st.session_state["current_page"] = "scanner"
-        st.rerun()
-with nav3:
-    if st.button(
-        f"📈 {st.session_state['selected_target']}",
-        type="primary" if st.session_state["current_page"] == "detail" else "secondary",
-        use_container_width=True,
-    ):
-        st.session_state["current_page"] = "detail"
-        st.rerun()
-
-df_krx = get_krx_list()
-index_start = (datetime.now() - timedelta(days=365 * 3)).strftime("%Y-%m-%d")
-market_indices = get_market_index_data(index_start)
-
-with st.sidebar:
-    st.header("👤 내 계정 (Supabase 영구 저장)")
-    sb_url, sb_key = get_supabase_creds()
-    if sb_url and sb_key:
-        st.caption(f"🟢 클라우드 연결됨 · 현재: **{st.session_state['user_label']}**")
+def render_stock_detail_section(
+    target,
+    df_krx,
+    saved_s,
+    uid,
+    params,
+    market_indices,
+    history_years,
+    entry_sensitivity,
+    rsi_period,
+    rsi_sig,
+    stoch_k,
+    stoch_smooth_k,
+    stoch_d,
+    key_prefix="detail",
+):
+    if not target:
+        return
+    t_str = str(target).strip()
+    t_lower = t_str.lower()
+    if t_str.isdigit():
+        match = df_krx[df_krx["Code"].astype(str) == t_str]
     else:
-        st.caption("⚪ Supabase 키 미설정 (임시/로컬 저장)")
+        match = df_krx[df_krx["Name"].astype(str).str.lower() == t_lower]
+        if match.empty:
+            match = df_krx[df_krx["Name"].astype(str).str.lower().str.contains(t_lower, na=False, regex=False)]
+    if match.empty:
+        st.error(f"'{target}' 종목을 찾을 수 없습니다. 정확한 종목명이나 6자리 코드를 입력해 주세요.")
+        return
 
-    with st.expander("아이디 전환 / 로그인", expanded=False):
-        in_uid = st.text_input("아이디(닉네임)", placeholder="예: hajin", key="login_uid")
-        in_pin = st.text_input("비밀번호(4자리 등)", type="password", placeholder="기억하기 쉬운 숫자", key="login_pin")
-        lc1, lc2 = st.columns(2)
-        with lc1:
-            if st.button("불러오기", use_container_width=True):
-                if in_uid.strip() and in_pin.strip():
-                    new_id = make_user_key(in_uid, in_pin)
-                    st.session_state["user_id"] = new_id
-                    st.session_state["user_label"] = in_uid.strip()
-                    st.session_state["user_settings"] = load_user_settings(new_id)
-                    st.rerun()
-        with lc2:
-            if st.button("기본으로", use_container_width=True):
-                st.session_state["user_id"] = "default"
-                st.session_state["user_label"] = "기본(공용)"
-                st.session_state["user_settings"] = load_user_settings("default")
-                st.rerun()
+    row_meta = match.iloc[0]
+    code, name, market = row_meta["Code"], row_meta["Name"], row_meta["Market"]
+    marcap = int(row_meta["Marcap"]) // 100000000 if ("Marcap" in match.columns and pd.notna(row_meta["Marcap"])) else 0
+    sector_meta = str(row_meta.get("Sector", "") or row_meta.get("Dept", "") or "").strip()
 
-    st.divider()
-    st.header("🎯 통합 종목 스캐너")
-    scan_mode = st.radio(
-        "검색 전략 선택",
-        [
-            "🔥 2~3일 스윙 기준봉 눌림목",
-            "🏆 최종 매수 가능 종목 (자동 검증)",
-            "🎯 고승률 실전 타점 스캐너",
-            "🔥 100점 스코어링 스캐너 (수급+추세+모멘텀)",
-            "반등 초입 스캐너 (지표 기반)",
-            "매물대·거래량 돌파/지지 검색",
-            "📐 차트 모양 기반 스캐너",
-        ],
-    )
-
-    if scan_mode == "🔥 2~3일 스윙 기준봉 눌림목":
-        bc_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 150, 80, step=10, key="bc_scan_cnt")
-        bc_min_amt_eok = st.number_input("최소 거래대금 (억 원)", min_value=0, max_value=5000, value=300, step=50, key="bc_min_amt")
-        bc_use_mkt = st.checkbox("지수 20일선 상승장 필터 적용", value=True, key="bc_use_mkt")
-        run_unified_btn = st.button("기준봉 눌림목 스캔 시작", type="primary", use_container_width=True)
-
-    elif scan_mode == "🏆 최종 매수 가능 종목 (자동 검증)":
-        pro_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 100, 40, step=10, key="pro_scan_cnt")
-        pro_min_score = st.slider("최소 100점 스코어", 30, 80, 50, step=5, key="pro_min_sc")
-        pro_min_win = st.slider("최소 백테스트 승률(%)", 30, 80, 50, step=5, key="pro_min_win")
-        pro_min_pf = st.slider("최소 백테스트 손익비(PF)", 0.8, 3.0, 1.2, step=0.1, key="pro_min_pf")
-        pro_use_mkt = st.checkbox("지수 20일선 상승장 필터 적용", value=True, key="pro_use_mkt")
-        run_unified_btn = st.button("최종 매수 가능 종목 찾기", type="primary", use_container_width=True)
-
-    elif scan_mode == "🎯 고승률 실전 타점 스캐너":
-        et_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 150, 60, step=10, key="et_scan_cnt")
-        et_min_amt_eok = st.number_input("최소 거래대금 (억 원)", min_value=0, max_value=5000, value=100, step=50, key="et_min_amt")
-        et_filter_types = st.multiselect(
-            "찾을 타점 유형",
-            ["눌림목", "POC돌파", "낙폭반등"],
-            default=["눌림목", "POC돌파", "낙폭반등"],
-            key="et_types",
-        )
-        et_use_market = st.checkbox("지수 20일선 상승장 필터 적용", value=True, key="et_use_mkt")
-        et_use_atr = st.checkbox("ATR 변동성 기반 손절/목표가 적용", value=True, key="et_use_atr")
-        et_min_rr = st.slider("최소 손익비 필터", 0.5, 3.0, 1.0, step=0.1, key="et_min_rr")
-        run_unified_btn = st.button("실전 타점 검색 시작", type="primary", use_container_width=True)
-
-    elif scan_mode == "🔥 100점 스코어링 스캐너 (수급+추세+모멘텀)":
-        sc_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 120, 50, step=10, key="sc_scan_cnt")
-        sc_min_marcap_eok = st.number_input("최소 시총 (억 원)", min_value=0, max_value=50000, value=1500, step=500, key="sc_min_mc")
-        sc_min_amt_eok = st.number_input("최소 거래대금 (억 원)", min_value=0, max_value=5000, value=100, step=50, key="sc_min_amt")
-        sc_max_chg = st.slider("당일 등락률 상한(고점 추격 방지 %)", 5, 30, 15, step=1, key="sc_max_chg")
-        sc_min_score = st.slider("최소 통과 점수 (100점 만점)", 20, 95, 50, step=5, key="sc_min_score")
-        run_unified_btn = st.button("100점 스코어링 검색 시작", type="primary", use_container_width=True)
-
-    elif scan_mode == "반등 초입 스캐너 (지표 기반)":
-        reb_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 150, 50, step=10, key="reb_scan_cnt")
-        reb_min_match = st.selectbox("최소 일치 지표 수", [1, 2, 3, 4], index=1, format_func=lambda x: f"{x}개 이상 일치", key="reb_min_match")
-        run_unified_btn = st.button("반등 초입 검색 시작", type="primary", use_container_width=True)
-
-    elif scan_mode == "매물대·거래량 돌파/지지 검색":
-        vp_scan_count = st.slider("스캔 대상 (거래대금 상위)", 20, 150, 60, step=10, key="vp_scan_cnt")
-        vp_lookback = st.slider("매물대 기간(일)", 60, 240, 120, step=20, key="vp_lookback")
-        vp_bins = st.slider("가격 구간 수(칸)", 10, 40, 20, step=5, key="vp_bins")
-        vp_vol_mult = st.slider("최소 거래량 배수(20일 대비)", 1.0, 5.0, 1.5, step=0.1, key="vp_vol_mult")
-        only_breakout = st.checkbox("POC 돌파 또는 지지 양봉만 보기", value=True, key="vp_only_bo")
-        run_unified_btn = st.button("매물대·거래량 검색 시작", type="primary", use_container_width=True)
-
-    else:
-        sh_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 150, 80, step=10, key="sh_scan_cnt")
-        sh_min_amt_eok = st.number_input("최소 거래대금 (억 원)", min_value=0, max_value=5000, value=200, step=50, key="sh_min_amt")
-        run_unified_btn = st.button("차트 모양 스캔 시작", type="primary", use_container_width=True)
-
-    st.divider()
-    st.header("🔍 개별 종목 직접 분석")
-    manual_target = st.text_input(
-        "종목명 또는 6자리 코드 입력 (대소문자 무관)",
-        value="",
-        placeholder="예: naver, NAVER, 삼성, 005930",
-        key="manual_search_input",
-    )
-
-    q = manual_target.strip()
-    if q:
-        q_lower = q.lower()
-        name_series = df_krx["Name"].astype(str)
-        code_series = df_krx["Code"].astype(str)
-        matched_df = df_krx[
-            name_series.str.lower().str.contains(q_lower, na=False, regex=False)
-            | code_series.str.lower().str.contains(q_lower, na=False, regex=False)
-        ].copy()
-
-        if not matched_df.empty:
-            matched_df["_exact"] = (name_series.loc[matched_df.index].str.lower() == q_lower) | (code_series.loc[matched_df.index] == q)
-            matched_df["_prefix"] = name_series.loc[matched_df.index].str.lower().str.startswith(q_lower)
-            matched_df = matched_df.sort_values(by=["_exact", "_prefix"], ascending=[False, False]).head(8)
-
-            st.caption(f"비슷한 종목 ({len(matched_df)}개) — 클릭 시 바로 분석")
-            for _, m_row in matched_df.iterrows():
-                m_name = str(m_row["Name"])
-                m_code = str(m_row["Code"])
-                m_mkt = str(m_row["Market"]) if "Market" in m_row else ""
-                if st.button(f"{m_name} ({m_code}) · {m_mkt}", key=f"pick_{m_code}", use_container_width=True):
-                    st.session_state["selected_target"] = m_name
-                    st.session_state["current_page"] = "detail"
-                    st.rerun()
+    start_kis_websocket(code)
+    start_day_label = "상장 전체"
+    try:
+        if history_years == 0:
+            ohlcv = fdr.DataReader(code)
         else:
-            st.caption("일치하는 종목이 없습니다.")
+            start_day = (datetime.now() - timedelta(days=365 * history_years)).strftime("%Y-%m-%d")
+            start_day_label = start_day
+            ohlcv = fdr.DataReader(code, start_day)
+    except Exception as e:
+        st.error(f"시세 데이터 조회 오류 ({name} / {code}): {e}")
+        return
 
-    if st.button("개별 종목 분석", use_container_width=True) and q:
-        q_lower = q.lower()
-        exact = df_krx[
-            (df_krx["Name"].astype(str).str.lower() == q_lower)
-            | (df_krx["Code"].astype(str).str.lower() == q_lower)
-        ]
-        if not exact.empty:
-            st.session_state["selected_target"] = str(exact["Name"].iloc[0])
-            st.session_state["current_page"] = "detail"
-            st.rerun()
-        else:
-            partial = df_krx[
-                df_krx["Name"].astype(str).str.lower().str.contains(q_lower, na=False, regex=False)
-                | df_krx["Code"].astype(str).str.lower().str.contains(q_lower, na=False, regex=False)
-            ]
-            if not partial.empty:
-                st.session_state["selected_target"] = str(partial["Name"].iloc[0])
-                st.session_state["current_page"] = "detail"
-                st.rerun()
+    if ohlcv is None or ohlcv.empty:
+        st.warning(f"'{name} ({code})'의 시세 데이터가 0건으로 반환되었습니다. (조회 시작일: {start_day_label})")
+        return
 
-    saved_s = st.session_state["user_settings"]
-    uid = st.session_state["user_id"]
+    df_daily_ind = add_technical_indicators(ohlcv, params)
+    _, m = evaluate_rebound_signals(df_daily_ind)
 
-    st.divider()
-    st.header("⚙️ 차트 및 지표 설정 (자동 저장)")
-    sens_opts = ["느슨함", "보통", "엄격"]
-    sens_idx = sens_opts.index(saved_s["entry_sensitivity"]) if saved_s["entry_sensitivity"] in sens_opts else 1
-    entry_sensitivity = st.radio(
-        "🎯 진입타점 민감도 (차트·스캐너·백테스트 공통)",
-        sens_opts,
-        index=sens_idx,
-        horizontal=True,
-        key="entry_sensitivity",
-    )
-    if entry_sensitivity != saved_s["entry_sensitivity"]:
-        saved_s["entry_sensitivity"] = entry_sensitivity
-        save_user_settings(saved_s, uid)
+    last_close = int(df_daily_ind["Close"].iloc[-1])
+    prev_close = int(df_daily_ind["Close"].iloc[-2]) if len(df_daily_ind) >= 2 else last_close
+    chg_val = last_close - prev_close
+    chg_pct = (chg_val / prev_close) * 100 if prev_close > 0 else 0.0
 
-    hy_opts = [1, 2, 3, 5, 0]
-    hy_idx = hy_opts.index(saved_s["history_years"]) if saved_s["history_years"] in hy_opts else 2
-    history_years = st.selectbox(
-        "차트 과거 데이터 조회 기간",
-        hy_opts,
-        index=hy_idx,
-        format_func=lambda x: "상장 전체" if x == 0 else f"최근 {x}년",
-    )
-    if history_years != saved_s["history_years"]:
-        saved_s["history_years"] = history_years
-        save_user_settings(saved_s, uid)
+    lv = calc_dynamic_price_levels(df_daily_ind, vp_lookback=120)
 
-    with st.expander("🔧 지표 수치 직접 변경", expanded=False):
-        hma_period = st.number_input("HMA 기간", 3, 60, 9, 1)
-        bb_period = st.number_input("볼린저밴드 기간", 5, 60, 20, 1)
-        bb_std = st.number_input("볼린저밴드 표준편차(σ)", 1.0, 4.0, 2.0, 0.5)
-        macd_fast = st.number_input("MACD 단기", 2, 50, 12, 1)
-        macd_slow = st.number_input("MACD 장기", 5, 100, 26, 1)
-        macd_sig = st.number_input("MACD 시그널", 2, 30, 9, 1)
-        adx_period = st.number_input("ADX 기간", 5, 50, 14, 1)
-        stoch_k = st.number_input("스토캐스틱 Fast %K", 5, 50, 5, 1)
-        stoch_smooth_k = st.number_input("스토캐스틱 Slow %K", 1, 20, 3, 1)
-        stoch_d = st.number_input("스토캐스틱 Slow %D", 1, 20, 3, 1)
-        rsi_period = st.number_input("RSI 기간", 2, 50, 14, 1)
-        rsi_sig = st.number_input("RSI 시그널 기간", 2, 30, 6, 1)
+    render_live_header(code, name, market, marcap, last_close, chg_val, chg_pct)
 
-    params = {
-        "hma_period": int(hma_period), "bb_period": int(bb_period), "bb_std": float(bb_std),
-        "macd_fast": int(macd_fast), "macd_slow": int(macd_slow), "macd_sig": int(macd_sig),
-        "adx_period": int(adx_period), "stoch_k": int(stoch_k), "stoch_smooth_k": int(stoch_smooth_k),
-        "stoch_d": int(stoch_d), "rsi_period": int(rsi_period), "rsi_sig": int(rsi_sig),
-    }
-
-saved_s = st.session_state["user_settings"]
-uid = st.session_state["user_id"]
-
-kp_ok = is_market_bullish("KOSPI", market_indices)
-kq_ok = is_market_bullish("KOSDAQ", market_indices)
-st.caption(
-    f"🧭 **현재 시장 지수(20일선):** "
-    f"KOSPI {'🟢 상승장' if kp_ok else '🔴 조정장'} | "
-    f"KOSDAQ {'🟢 상승장' if kq_ok else '🔴 조정장'} | "
-    f"👤 계정: **{st.session_state['user_label']}**"
-)
-
-# --- 스캐너 실행 ---
-if run_unified_btn:
-    found = []
-    chg_col = "ChangesRatio" if "ChangesRatio" in df_krx.columns else ("ChagesRatio" if "ChagesRatio" in df_krx.columns else None)
-
-    if scan_mode == "🔥 2~3일 스윙 기준봉 눌림목":
-        base_df = df_krx.copy()
-        if "Amount" in base_df.columns:
-            base_df = base_df[base_df["Amount"] >= bc_min_amt_eok * 1_0000_0000]
-        base_df = base_df[~base_df["Name"].str.contains("스팩|ETN|ETF|리츠", na=False)]
-        candidates = base_df.sort_values(by="Amount", ascending=False).head(bc_scan_count)
-
-        start_bc_day = (datetime.now() - timedelta(days=120)).strftime("%Y-%m-%d")
-        prog = st.progress(0, text="2~3일 스윙 기준봉 눌림목 스캔 중...")
-        total = len(candidates)
-
-        for idx, (_, row) in enumerate(candidates.iterrows()):
-            b_code, b_name = row["Code"], row["Name"]
-            b_mkt = row["Market"] if "Market" in row else "KOSPI"
-            chg_val = round(float(row[chg_col]), 2) if chg_col and pd.notna(row[chg_col]) else 0.0
-
-            if bc_use_mkt and not is_market_bullish(b_mkt, market_indices):
-                prog.progress((idx + 1) / max(1, total), text=f"지수필터 제외: {b_name}")
-                continue
-
-            try:
-                b_ohlcv = fdr.DataReader(b_code, start_bc_day)
-                if not b_ohlcv.empty and len(b_ohlcv) >= 35:
-                    df_b = add_technical_indicators(b_ohlcv, params)
-                    b_res = evaluate_base_candle_pullback(df_b, sensitivity=entry_sensitivity)
-                    if b_res:
-                        found.append({
-                            "종목명": b_name,
-                            "시장": b_mkt,
-                            "코드": b_code,
-                            "타점구간": b_res["zone"],
-                            "기준봉일자": b_res["base_date"],
-                            "경과일": f"+{b_res['days_since']}일",
-                            "거래량비율(%)": b_res["vol_dry_pct"],
-                            "현재가": int(b_ohlcv["Close"].iloc[-1]),
-                            "등락률(%)": chg_val,
-                            "손절가(기준봉시가)": b_res["stop_loss"],
-                            "1차목표가(전고점)": b_res["target_price"],
-                            "손익비": b_res["rr_ratio"],
-                        })
-            except Exception:
-                pass
-            prog.progress((idx + 1) / max(1, total), text=f"기준봉 눌림 스캔 ({idx + 1}/{total}): {b_name}")
-        prog.empty()
-        st.session_state["unified_mode_label"] = f"🔥 2~3일 스윙 기준봉 눌림목 ({entry_sensitivity})"
-        st.session_state["unified_results"] = (
-            pd.DataFrame(found).sort_values(by=["거래량비율(%)", "손익비"], ascending=[True, False]).reset_index(drop=True)
-            if found else pd.DataFrame()
-        )
-
-    elif scan_mode == "🏆 최종 매수 가능 종목 (자동 검증)":
-        base_df = df_krx.copy()
-        if "Amount" in base_df.columns:
-            base_df = base_df[base_df["Amount"] >= 100 * 1_0000_0000]
-        base_df = base_df[~base_df["Name"].str.contains("스팩|ETN|ETF|리츠", na=False)]
-        candidates = base_df.sort_values(by="Amount", ascending=False).head(pro_scan_count)
-
-        start_pro_day = (datetime.now() - timedelta(days=400)).strftime("%Y-%m-%d")
-        prog = st.progress(0, text="5단계 조건(타점+수급+화살표+백테스팅) 자동 검증 중...")
-        total = len(candidates)
-
-        for idx, (_, row) in enumerate(candidates.iterrows()):
-            p_code, p_name = row["Code"], row["Name"]
-            p_mkt = row["Market"] if "Market" in row else "KOSPI"
-            chg_val = round(float(row[chg_col]), 2) if chg_col and pd.notna(row[chg_col]) else 0.0
-
-            if pro_use_mkt and not is_market_bullish(p_mkt, market_indices):
-                prog.progress((idx + 1) / max(1, total), text=f"지수필터 제외: {p_name} ({p_mkt})")
-                continue
-
-            try:
-                p_ohlcv = fdr.DataReader(p_code, start_pro_day)
-                if p_ohlcv.empty or len(p_ohlcv) < 120:
-                    continue
-
-                df_p = add_technical_indicators(p_ohlcv, params)
-                res_et = evaluate_entry_timing(df_p, vp_lookback=120, use_atr=True, sensitivity=entry_sensitivity)
-                if not res_et:
-                    continue
-
-                sc_res = calculate_stock_score(p_ohlcv, investor_df=None, price_info={})
-                if sc_res["total_score"] < pro_min_score:
-                    continue
-
-                last_r = p_ohlcv.iloc[-1]
-                rng = float(last_r["High"]) - float(last_r["Low"])
-                buy_ratio = ((float(last_r["Close"]) - float(last_r["Low"])) / rng) if rng > 0 else 0.5
-                buy_pct = round(buy_ratio * 100, 1)
-                if buy_pct < 55.0:
-                    continue
-
-                _, bt_sum, _ = run_entry_timing_backtest(
-                    df_p,
-                    market_name=p_mkt,
-                    index_dict=market_indices,
-                    lookback_days=250,
-                    hold_days=10,
-                    min_rr=1.0,
-                    use_market_filter=False,
-                    use_atr=True,
-                    use_partial_tp=True,
-                    sensitivity=entry_sensitivity,
-                )
-                if "message" in bt_sum:
-                    continue
-                if bt_sum["win_rate"] < pro_min_win or bt_sum["profit_factor"] < pro_min_pf:
-                    continue
-
-                found.append({
-                    "종목명": p_name,
-                    "시장": p_mkt,
-                    "코드": p_code,
-                    "타점유형": res_et["tags"],
-                    "100점점수": sc_res["total_score"],
-                    "백테승률(%)": bt_sum["win_rate"],
-                    "손익비(PF)": bt_sum["profit_factor"],
-                    "매수비율(%)": buy_pct,
-                    "현재가": int(p_ohlcv["Close"].iloc[-1]),
-                    "등락률(%)": chg_val,
-                    "손절가(ATR)": res_et["stop_loss"],
-                    "1차목표가": res_et["target_price"],
-                    "포착근거": res_et["reasons"],
-                })
-            except Exception:
-                pass
-            prog.progress((idx + 1) / max(1, total), text=f"자동 검증 ({idx + 1}/{total}): {p_name}")
-        prog.empty()
-        st.session_state["unified_mode_label"] = f"🏆 최종 매수 가능 종목 ({entry_sensitivity})"
-        st.session_state["unified_results"] = (
-            pd.DataFrame(found).sort_values(by=["백테승률(%)", "손익비(PF)", "100점점수"], ascending=[False, False, False]).reset_index(drop=True)
-            if found else pd.DataFrame()
-        )
-
-    elif scan_mode == "🎯 고승률 실전 타점 스캐너":
-        base_df = df_krx.copy()
-        if "Amount" in base_df.columns:
-            base_df = base_df[base_df["Amount"] >= et_min_amt_eok * 1_0000_0000]
-        base_df = base_df[~base_df["Name"].str.contains("스팩|ETN|ETF|리츠", na=False)]
-        candidates = base_df.sort_values(by="Amount", ascending=False).head(et_scan_count)
-
-        start_et_day = (datetime.now() - timedelta(days=260)).strftime("%Y-%m-%d")
-        prog = st.progress(0, text="고승률 실전 타점(지수필터+ATR) 분석 중...")
-        total = len(candidates)
-
-        for idx, (_, row) in enumerate(candidates.iterrows()):
-            e_code, e_name = row["Code"], row["Name"]
-            e_mkt = row["Market"] if "Market" in row else "KOSPI"
-            chg_val = round(float(row[chg_col]), 2) if chg_col and pd.notna(row[chg_col]) else 0.0
-
-            if et_use_market and not is_market_bullish(e_mkt, market_indices):
-                prog.progress((idx + 1) / max(1, total), text=f"지수필터 제외: {e_name} ({e_mkt})")
-                continue
-
-            try:
-                e_ohlcv = fdr.DataReader(e_code, start_et_day)
-                if not e_ohlcv.empty and len(e_ohlcv) >= 65:
-                    df_e = add_technical_indicators(e_ohlcv, params)
-                    res_e = evaluate_entry_timing(df_e, vp_lookback=120, use_atr=et_use_atr, sensitivity=entry_sensitivity)
-                    if res_e and res_e["rr_ratio"] >= et_min_rr:
-                        matched_tags = [t for t in et_filter_types if t in res_e["tags"]]
-                        if matched_tags:
-                            found.append({
-                                "종목명": e_name,
-                                "시장": e_mkt,
-                                "코드": e_code,
-                                "타점유형": res_e["tags"],
-                                "현재가": int(e_ohlcv["Close"].iloc[-1]),
-                                "등락률(%)": chg_val,
-                                "20일이격(%)": res_e["disparity_20"],
-                                "거래량배수": res_e["vol_ratio"],
-                                "손절가": res_e["stop_loss"],
-                                "손절폭(%)": f"-{res_e['risk_pct']}%",
-                                "1차목표가": res_e["target_price"],
-                                "손익비": res_e["rr_ratio"],
-                                "포착근거": res_e["reasons"],
-                            })
-            except Exception:
-                pass
-            prog.progress((idx + 1) / max(1, total), text=f"실전 타점 스캔 ({idx + 1}/{total}): {e_name}")
-        prog.empty()
-        st.session_state["unified_mode_label"] = f"🎯 고승률 실전 타점 ({entry_sensitivity})"
-        st.session_state["unified_results"] = (
-            pd.DataFrame(found).sort_values(by=["손익비", "거래량배수"], ascending=[False, False]).reset_index(drop=True)
-            if found else pd.DataFrame()
-        )
-
-    elif scan_mode == "🔥 100점 스코어링 스캐너 (수급+추세+모멘텀)":
-        base_df = df_krx.copy()
-        if "Marcap" in base_df.columns:
-            base_df = base_df[base_df["Marcap"] >= sc_min_marcap_eok * 1_0000_0000]
-        if "Amount" in base_df.columns:
-            base_df = base_df[base_df["Amount"] >= sc_min_amt_eok * 1_0000_0000]
-        if chg_col:
-            base_df = base_df[(base_df[chg_col] >= -3.0) & (base_df[chg_col] <= sc_max_chg)]
-
-        base_df = base_df[~base_df["Name"].str.contains("스팩|ETN|ETF|리츠", na=False)]
-        candidates = base_df.sort_values(by="Amount", ascending=False).head(sc_scan_count)
-
-        kis_token_ok = get_kis_access_token() is not None
-        start_sc_day = (datetime.now() - timedelta(days=380)).strftime("%Y-%m-%d")
-        prog = st.progress(0, text="100점 스코어링 정밀 분석 중...")
-        total = len(candidates)
-        all_scored = []
-
-        for idx, (_, row) in enumerate(candidates.iterrows()):
-            s_code, s_name = row["Code"], row["Name"]
-            chg_val = round(float(row[chg_col]), 2) if chg_col and pd.notna(row[chg_col]) else 0.0
-            try:
-                s_ohlcv = fdr.DataReader(s_code, start_sc_day)
-                if not s_ohlcv.empty and len(s_ohlcv) >= 120:
-                    p_info = fetch_kis_price_info(s_code) if kis_token_ok else {}
-                    inv_df = fetch_kis_investor_df(s_code) if kis_token_ok else pd.DataFrame()
-                    if kis_token_ok:
-                        time.sleep(0.08)
-                    sc_res = calculate_stock_score(s_ohlcv, inv_df, p_info)
-                    all_scored.append({
-                        "종목명": s_name,
-                        "코드": s_code,
-                        "총점(100)": sc_res["total_score"],
-                        "현재가": int(s_ohlcv["Close"].iloc[-1]),
-                        "등락률(%)": chg_val,
-                        "거래량비율(%)": sc_res["vol_ratio"],
-                        "RSI(14)": sc_res["rsi"],
-                        "손절가": sc_res["stop_loss"],
-                        "1차목표가(+12%)": sc_res["target_price"],
-                        "핵심근거": sc_res["reasons"],
-                    })
-            except Exception:
-                pass
-            prog.progress((idx + 1) / max(1, total), text=f"100점 스코어링 ({idx + 1}/{total}): {s_name}")
-        prog.empty()
-
-        found = [x for x in all_scored if x["총점(100)"] >= sc_min_score]
-        if not found and all_scored:
-            found = sorted(all_scored, key=lambda x: x["총점(100)"], reverse=True)[:10]
-
-        st.session_state["unified_mode_label"] = "🔥 100점 스코어링"
-        st.session_state["unified_results"] = (
-            pd.DataFrame(found).sort_values(by=["총점(100)", "거래량비율(%)"], ascending=[False, False]).reset_index(drop=True)
-            if found else pd.DataFrame()
-        )
-
-    elif scan_mode == "반등 초입 스캐너 (지표 기반)":
-        candidates = df_krx.sort_values(by="Amount", ascending=False).head(reb_scan_count)
-        start_day_scan = (datetime.now() - timedelta(days=180)).strftime("%Y-%m-%d")
-        prog = st.progress(0, text="반등 초입 지표 계산 중...")
-        total = len(candidates)
-        for idx, (_, row) in enumerate(candidates.iterrows()):
-            c_code, c_name = row["Code"], row["Name"]
-            try:
-                ohlcv_s = fdr.DataReader(c_code, start_day_scan)
-                if not ohlcv_s.empty and len(ohlcv_s) >= 60:
-                    df_ind = add_technical_indicators(ohlcv_s, params)
-                    sigs, m_s = evaluate_rebound_signals(df_ind)
-                    if len(sigs) >= reb_min_match:
-                        found.append({
-                            "종목명": c_name, "코드": c_code, "현재가": int(ohlcv_s["Close"].iloc[-1]),
-                            "등락률(%)": round(float(row[chg_col]), 2) if chg_col and chg_col in row else 0.0,
-                            "20일낙폭(%)": round(float(m_s["Drawdown_20"]), 1) if pd.notna(m_s["Drawdown_20"]) else None,
-                            "일치 수": len(sigs), "포착 신호": ", ".join(sigs),
-                            "스토캐스틱K": round(float(m_s["Stoch_K"]), 1) if pd.notna(m_s["Stoch_K"]) else None,
-                            f"RSI{rsi_period}": round(float(m_s["RSI"]), 1) if pd.notna(m_s["RSI"]) else None,
-                        })
-            except Exception:
-                pass
-            prog.progress((idx + 1) / total, text=f"반등 초입 스캔 ({idx + 1}/{total}): {c_name}")
-        prog.empty()
-        st.session_state["unified_mode_label"] = "반등 초입"
-        st.session_state["unified_results"] = pd.DataFrame(found).sort_values(by=["일치 수", "20일낙폭(%)"], ascending=[False, True]).reset_index(drop=True) if found else pd.DataFrame()
-
-    elif scan_mode == "매물대·거래량 돌파/지지 검색":
-        candidates = df_krx.sort_values(by="Amount", ascending=False).head(vp_scan_count)
-        start_vp_day = (datetime.now() - timedelta(days=vp_lookback * 2 + 60)).strftime("%Y-%m-%d")
-        prog = st.progress(0, text="매물대 및 거래량 분석 중...")
-        total = len(candidates)
-        for idx, (_, row) in enumerate(candidates.iterrows()):
-            v_code, v_name = row["Code"], row["Name"]
-            try:
-                v_ohlcv = fdr.DataReader(v_code, start_vp_day)
-                v_res = evaluate_vp_signal(v_ohlcv, vp_lookback, vp_bins, vp_vol_mult)
-                if v_res and v_res["vol_ratio"] >= vp_vol_mult:
-                    if (not only_breakout) or any(s in ["POC 상향돌파", "POC 지지·양봉"] for s in v_res["signals"]):
-                        found.append({"종목명": v_name, "코드": v_code, "현재가": int(v_ohlcv["Close"].iloc[-1]), "등락률(%)": round(float(row[chg_col]), 2) if chg_col and chg_col in row else 0.0, "최대매물대(POC)": v_res["poc_price"], "POC 대비(%)": v_res["dist_poc_pct"], "거래량배수": v_res["vol_ratio"], "포착 신호": ", ".join(v_res["signals"])})
-            except Exception:
-                pass
-            prog.progress((idx + 1) / total, text=f"매물대 스캔 ({idx + 1}/{total}): {v_name}")
-        prog.empty()
-        st.session_state["unified_mode_label"] = "매물대·거래량"
-        st.session_state["unified_results"] = pd.DataFrame(found).sort_values(by="거래량배수", ascending=False).reset_index(drop=True) if found else pd.DataFrame()
-
-    else:
-        base_df = df_krx.copy()
-        if "Amount" in base_df.columns:
-            base_df = base_df[base_df["Amount"] >= sh_min_amt_eok * 1_0000_0000]
-        base_df = base_df[~base_df["Name"].str.contains("스팩|ETN|ETF|리츠", na=False)]
-        candidates = base_df.sort_values(by="Amount", ascending=False).head(sh_scan_count)
-        start_sh_day = (datetime.now() - timedelta(days=120)).strftime("%Y-%m-%d")
-        prog = st.progress(0, text="차트 모양 기반 스캔 중...")
-        total = len(candidates)
-        for idx, (_, row) in enumerate(candidates.iterrows()):
-            s_code, s_name = row["Code"], row["Name"]
-            chg_val = round(float(row[chg_col]), 2) if chg_col and pd.notna(row[chg_col]) else 0.0
-            try:
-                s_ohlcv = fdr.DataReader(s_code, start_sh_day)
-                s_res = evaluate_chart_shape(s_ohlcv)
-                if s_res:
-                    found.append({
-                        "종목명": s_name,
-                        "코드": s_code,
-                        "차트 모양": s_res["shapes"],
-                        "현재가": int(s_ohlcv["Close"].iloc[-1]),
-                        "등락률(%)": chg_val,
-                        "손절가": s_res["stop_loss"],
-                        "1차목표가": s_res["target_price"],
-                        "손익비": s_res["rr_ratio"],
-                    })
-            except Exception:
-                pass
-            prog.progress((idx + 1) / max(1, total), text=f"차트 모양 스캔 ({idx + 1}/{total}): {s_name}")
-        prog.empty()
-        st.session_state["unified_mode_label"] = "📐 차트 모양 기반"
-        st.session_state["unified_results"] = pd.DataFrame(found).sort_values(by="손익비", ascending=False).reset_index(drop=True) if found else pd.DataFrame()
-
-    st.session_state["current_page"] = "scanner"
-    st.rerun()
-
-# ==================== [1] 홈 화면 ====================
-if st.session_state["current_page"] == "home":
-    st.markdown("### ⭐ 내 즐겨찾기")
     fav_list = saved_s.get("favorites", [])
-    if fav_list:
-        fav_cols = st.columns(min(4, max(1, len(fav_list))))
-        for i, f_name in enumerate(fav_list):
-            with fav_cols[i % len(fav_cols)]:
-                if st.button(f"⭐ {f_name}", key=f"fav_btn_{f_name}", use_container_width=True):
-                    st.session_state["selected_target"] = f_name
-                    st.session_state["current_page"] = "detail"
-                    st.rerun()
+    is_fav = name in fav_list
+    if st.button("💔 즐겨찾기 해제" if is_fav else "⭐ 즐겨찾기에 추가", key=f"{key_prefix}_toggle_fav_{code}"):
+        if is_fav:
+            fav_list.remove(name)
+        else:
+            fav_list.append(name)
+        saved_s["favorites"] = fav_list
+        save_user_settings(saved_s, uid)
+        st.rerun()
+
+    positions = saved_s.setdefault("positions", {})
+    my_pos = positions.get(code, {"avg_price": 0, "qty": 0})
+
+    with st.expander(f"💰 내 매수 정보 입력 ({name})", expanded=(my_pos.get("avg_price", 0) > 0)):
+        p_c1, p_c2, p_c3 = st.columns([1.2, 1.0, 0.8])
+        with p_c1:
+            in_avg = st.number_input("내 매수단가 (원)", min_value=0, step=100, value=int(my_pos.get("avg_price", 0)), key=f"{key_prefix}_avg_{code}")
+        with p_c2:
+            in_qty = st.number_input("보유 수량 (주)", min_value=0, step=1, value=int(my_pos.get("qty", 0)), key=f"{key_prefix}_qty_{code}")
+        with p_c3:
+            st.write("")
+            if st.button("저장", key=f"{key_prefix}_save_pos_{code}", use_container_width=True):
+                if in_avg > 0 and in_qty > 0:
+                    positions[code] = {"avg_price": int(in_avg), "qty": int(in_qty)}
+                else:
+                    positions.pop(code, None)
+                saved_s["positions"] = positions
+                save_user_settings(saved_s, uid)
+                st.rerun()
+
+    dd_txt = f"{m['Drawdown_20']:.1f}%" if pd.notna(m.get("Drawdown_20")) else "-"
+    vr_txt = f"{m['Vol_Ratio5']:.2f}배" if pd.notna(m.get("Vol_Ratio5")) else "-"
+
+    my_avg = int(positions.get(code, {}).get("avg_price", 0))
+    my_qty = int(positions.get(code, {}).get("qty", 0))
+    my_buy_total = my_avg * my_qty
+    my_eval_total = last_close * my_qty
+    my_pnl = my_eval_total - my_buy_total
+    my_pnl_pct = ((last_close - my_avg) / my_avg * 100) if my_avg > 0 else 0.0
+
+    if my_buy_total > 0:
+        col1, col2, col3, col4, col5 = st.columns(5)
+        col1.metric("내 매수금액", f"{my_buy_total:,}원", f"{my_avg:,}원 × {my_qty:,}주")
+        col2.metric("평가손익 / 수익률", f"{my_pnl:+,}원", f"{my_pnl_pct:+.2f}%")
+        col3.metric("20일 낙폭", dd_txt)
+        col4.metric(f"손절가({lv['stop_label']})", f"{lv['stop_loss']:,}원", f"{lv['stop_pct']:+.1f}%")
+        col5.metric(f"1차 목표가({lv['target_label']})", f"{lv['target_price']:,}원", f"{lv['target_pct']:+.1f}% · 손익비 1:{lv['rr_ratio']}")
     else:
-        st.caption("아직 등록된 즐겨찾기 종목이 없습니다. 종목 상세 화면에서 추가해 보세요.")
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("20일 낙폭", dd_txt)
+        col2.metric(f"손절가({lv['stop_label']})", f"{lv['stop_loss']:,}원", f"{lv['stop_pct']:+.1f}%")
+        col3.metric(f"1차 목표가({lv['target_label']})", f"{lv['target_price']:,}원", f"{lv['target_pct']:+.1f}% · 손익비 1:{lv['rr_ratio']}")
+        col4.metric("수급배수(5일)", vr_txt)
 
-    st.divider()
-    st.markdown("### 🔥 거래대금 상위 20종목 (행 클릭 시 종목 상세)")
-    top_df = df_krx[~df_krx["Name"].astype(str).str.contains("스팩|ETN|ETF|리츠", na=False)].copy()
-    chg_col_main = "ChangesRatio" if "ChangesRatio" in top_df.columns else ("ChagesRatio" if "ChagesRatio" in top_df.columns else None)
+    render_live_signal_banner(code, ohlcv, params, market, market_indices, sensitivity=entry_sensitivity)
 
-    has_amount = "Amount" in top_df.columns and pd.to_numeric(top_df["Amount"], errors="coerce").fillna(0).max() > 0
-    if has_amount:
-        top_df = top_df.sort_values(by="Amount", ascending=False).head(20).reset_index(drop=True)
-        metric_col_name = "거래대금(억)"
-        metric_values = (pd.to_numeric(top_df["Amount"], errors="coerce").fillna(0) / 1_0000_0000).round(0).astype(int)
-    elif "Volume" in top_df.columns:
-        top_df = top_df.sort_values(by="Volume", ascending=False).head(20).reset_index(drop=True)
-        metric_col_name = "거래량(백업)"
-        metric_values = pd.to_numeric(top_df["Volume"], errors="coerce").fillna(0).astype(int)
-        st.caption("※ 거래대금(Amount) 데이터가 없어 거래량 기준으로 대체 표시 중입니다.")
-    else:
-        top_df = pd.DataFrame()
-        metric_col_name = ""
-        metric_values = None
+    tab1, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+        "📉 1. MTS 통합 차트",
+        "📊 2. 기본적 분석 (DART)",
+        "🧠 3. 심리적 분석 (뉴스)",
+        "🧪 4. 100점 백테스팅",
+        "🎯 5. 3대 타점 백테스팅",
+        "🔥 6. 기준봉 눌림 백테스팅",
+    ])
 
-    if not top_df.empty:
-        disp_top = pd.DataFrame({
-            "순위": range(1, len(top_df) + 1),
-            "종목명": top_df["Name"].astype(str),
-            "코드": top_df["Code"].astype(str),
-            "시장": top_df["Market"].astype(str) if "Market" in top_df.columns else "",
-            "현재가": pd.to_numeric(top_df["Close"], errors="coerce").fillna(0).astype(int) if "Close" in top_df.columns else 0,
-            "등락률(%)": pd.to_numeric(top_df[chg_col_main], errors="coerce").round(2).fillna(0.0) if chg_col_main else 0.0,
-            metric_col_name: metric_values,
-        })
-        top_event = st.dataframe(
-            disp_top,
-            use_container_width=True,
-            hide_index=True,
-            on_select="rerun",
-            selection_mode="single-row",
-            key="top20_amt_table",
-            column_config={
-                "현재가": st.column_config.NumberColumn("현재가", format="%,d"),
-                "등락률(%)": st.column_config.NumberColumn("등락률(%)", format="%.2f%%"),
-                metric_col_name: st.column_config.NumberColumn(metric_col_name, format="%,d"),
-            },
+    with tab1:
+        tf_opts = ["일", "주", "월"]
+        tf_idx = tf_opts.index(saved_s["timeframe"]) if saved_s["timeframe"] in tf_opts else 0
+        pl_opts = ["1개월", "3개월", "6개월", "1년", "전체"]
+        pl_idx = pl_opts.index(saved_s["period_label"]) if saved_s["period_label"] in pl_opts else 1
+
+        ctrl1, ctrl2, ctrl3 = st.columns([0.9, 1.8, 0.9])
+        with ctrl1:
+            timeframe = st.radio("봉 주기", tf_opts, index=tf_idx, horizontal=True, label_visibility="collapsed", key=f"{key_prefix}_tf_{code}")
+            if timeframe != saved_s["timeframe"]:
+                saved_s["timeframe"] = timeframe
+                save_user_settings(saved_s, uid)
+        with ctrl2:
+            period_label = st.radio("표시 기간", pl_opts, index=pl_idx, horizontal=True, label_visibility="collapsed", key=f"{key_prefix}_pl_{code}")
+            if period_label != saved_s["period_label"]:
+                saved_s["period_label"] = period_label
+                save_user_settings(saved_s, uid)
+        with ctrl3:
+            if st.button("🔄 차트 최신가 반영", use_container_width=True, key=f"{key_prefix}_refresh_{code}"):
+                st.rerun()
+
+        saved_opts = [o for o in saved_s.get("show_opts", ALL_CHART_OPTS) if o in ALL_CHART_OPTS]
+        show_opts = st.multiselect(
+            "표시 항목 및 보조지표 ON/OFF",
+            ALL_CHART_OPTS,
+            default=saved_opts if saved_opts else ALL_CHART_OPTS,
+            label_visibility="collapsed",
+            key=f"{key_prefix}_opts_{code}",
         )
-        if top_event.selection.rows:
-            clicked_top = disp_top.iloc[top_event.selection.rows[0]]["종목명"]
-            st.session_state["selected_target"] = clicked_top
-            st.session_state["current_page"] = "detail"
-            st.rerun()
-    else:
-        st.info("거래대금 데이터를 불러오지 못했습니다.")
+        if show_opts != saved_s.get("show_opts"):
+            saved_s["show_opts"] = show_opts
+            save_user_settings(saved_s, uid)
 
-# ==================== [2] 스캐너 결과 화면 ====================
-elif st.session_state["current_page"] == "scanner":
-    if st.session_state["unified_results"] is None:
-        st.info("왼쪽 사이드바(≫)에서 스캐너 전략을 선택하고 검색 버튼을 눌러주세요.")
-    else:
-        u_df = st.session_state["unified_results"]
-        u_label = st.session_state["unified_mode_label"]
-        st.subheader(f"📋 [{u_label}] 검색 결과 (총 {len(u_df)}개)")
-        if not u_df.empty:
-            st.caption("행을 클릭하면 해당 종목의 상세 분석 및 차트 화면으로 이동합니다.")
-            u_event = st.dataframe(
-                u_df,
+        tf_len = len(resample_ohlcv(ohlcv, timeframe))
+        period_bars = (
+            {"1개월": 22, "3개월": 65, "6개월": 125, "1년": 250, "전체": max(1, tf_len)}[period_label]
+            if timeframe == "일"
+            else (
+                {"1개월": 5, "3개월": 13, "6개월": 26, "1년": 52, "전체": max(1, tf_len)}[period_label]
+                if timeframe == "주"
+                else {"1개월": 3, "3개월": 6, "6개월": 12, "1년": 24, "전체": max(1, tf_len)}[period_label]
+            )
+        )
+
+        inv_df = fetch_kis_investor_df(code)
+
+        render_live_chart_section(
+            code=code,
+            ohlcv_df=ohlcv,
+            params=params,
+            market=market,
+            index_dict=market_indices,
+            timeframe=timeframe,
+            period_bars=period_bars,
+            show_opts=show_opts,
+            inv_df=inv_df,
+            history_years=history_years,
+            rsi_period=rsi_period,
+            rsi_sig=rsi_sig,
+            stoch_k=stoch_k,
+            stoch_smooth_k=stoch_smooth_k,
+            stoch_d=stoch_d,
+            sensitivity=entry_sensitivity,
+        )
+
+        st.markdown("#### 🏦 외국인 · 기관 · 개인 순매수 동향 (KIS REST API)")
+        if inv_df is not None and not inv_df.empty and "frgn_ntby_qty" in inv_df.columns:
+            show_inv = inv_df.copy().head(15)
+            for col in ["prsn_ntby_qty", "frgn_ntby_qty", "orgn_ntby_qty"]:
+                if col in show_inv.columns:
+                    show_inv[col] = pd.to_numeric(show_inv[col], errors="coerce").fillna(0).astype(int)
+
+            f5 = int(show_inv["frgn_ntby_qty"].head(5).sum()) if "frgn_ntby_qty" in show_inv.columns else 0
+            o5 = int(show_inv["orgn_ntby_qty"].head(5).sum()) if "orgn_ntby_qty" in show_inv.columns else 0
+            p5 = int(show_inv["prsn_ntby_qty"].head(5).sum()) if "prsn_ntby_qty" in show_inv.columns else 0
+
+            ic1, ic2, ic3 = st.columns(3)
+            ic1.metric("최근 5일 외국인", f"{f5:+,}주")
+            ic2.metric("최근 5일 기관", f"{o5:+,}주")
+            ic3.metric("최근 5일 개인", f"{p5:+,}주")
+
+            st.markdown("##### 📐 기간별 외인·기관 추정 평균단가 (순매수 가중평균)")
+            avg_info = calc_investor_avg_prices(inv_df)
+            avg_df = pd.DataFrame(avg_info["rows"])
+            st.dataframe(
+                avg_df,
                 use_container_width=True,
                 hide_index=True,
-                on_select="rerun",
-                selection_mode="single-row",
-                key="unified_table",
+                column_config={
+                    "외인 순매수(주)": st.column_config.NumberColumn("외인 순매수(주)", format="%+,d"),
+                    "외인 추정 평균단가": st.column_config.NumberColumn("외인 추정 평균단가", format="%,d"),
+                    "기관 순매수(주)": st.column_config.NumberColumn("기관 순매수(주)", format="%+,d"),
+                    "기관 추정 평균단가": st.column_config.NumberColumn("기관 추정 평균단가", format="%,d"),
+                },
             )
-            if u_event.selection.rows:
-                clicked_name = u_df.iloc[u_event.selection.rows[0]]["종목명"]
-                st.session_state["selected_target"] = clicked_name
-                st.session_state["current_page"] = "detail"
-                st.rerun()
+            if avg_info["available_days"] < 65:
+                st.caption(f"※ KIS 일별 응답이 최근 {avg_info['available_days']}거래일치만 제공되어 3개월 구간은 보유 중인 데이터 범위로 집계되었습니다.")
+
+            cols_map = {
+                "stck_bsop_date": "일자",
+                "stck_clpr": "종가",
+                "frgn_ntby_qty": "외국인 순매수(주)",
+                "orgn_ntby_qty": "기관 순매수(주)",
+                "prsn_ntby_qty": "개인 순매수(주)",
+            }
+            valid_cols = [c for c in cols_map if c in show_inv.columns]
+            st.dataframe(
+                show_inv[valid_cols].rename(columns=cols_map),
+                use_container_width=True,
+                hide_index=True,
+            )
         else:
-            st.info(f"[{u_label}] 조건에 맞는 종목이 없습니다. 왼쪽 사이드바에서 조건을 완화해 보세요.")
+            st.info("KIS REST API 키가 연결되어 있지 않거나 장외 시간/조회 제한으로 수급 데이터를 불러오지 못했습니다.")
 
-# ==================== [3] 개별 종목 상세 화면 ====================
-elif st.session_state["current_page"] == "detail":
-    target = st.session_state["selected_target"]
-    if target:
-        t_str = str(target).strip()
-        t_lower = t_str.lower()
-        if t_str.isdigit():
-            match = df_krx[df_krx["Code"].astype(str) == t_str]
-        else:
-            match = df_krx[df_krx["Name"].astype(str).str.lower() == t_lower]
-            if match.empty:
-                match = df_krx[df_krx["Name"].astype(str).str.lower().str.contains(t_lower, na=False, regex=False)]
-        if match.empty:
-            st.error(f"'{target}' 종목을 찾을 수 없습니다. 정확한 종목명이나 6자리 코드를 입력해 주세요.")
-            st.stop()
+    with tab3:
+        st.subheader(f"📊 {name} ({code}) 기본적 분석 & 재무상태")
 
-        row_meta = match.iloc[0]
-        code, name, market = row_meta["Code"], row_meta["Name"], row_meta["Market"]
-        marcap = int(row_meta["Marcap"]) // 100000000 if ("Marcap" in match.columns and pd.notna(row_meta["Marcap"])) else 0
-        sector_meta = str(row_meta.get("Sector", "") or row_meta.get("Dept", "") or "").strip()
+        profile = fetch_dart_company_profile(code)
+        sector_txt = sector_meta or (f"업종코드 {profile.get('induty_code')}" if profile.get("induty_code") else market)
+        ceo_txt = profile.get("ceo_nm") or "-"
+        est_dt = profile.get("est_dt") or ""
+        est_txt = f"{est_dt[:4]}-{est_dt[4:6]}-{est_dt[6:8]}" if len(est_dt) == 8 else "-"
+        home_url = profile.get("hm_url") or ""
+        if home_url and not home_url.startswith("http"):
+            home_url = f"https://{home_url}"
 
-        start_kis_websocket(code)
-        start_day_label = "상장 전체"
-        try:
-            if history_years == 0:
-                ohlcv = fdr.DataReader(code)
-            else:
-                start_day = (datetime.now() - timedelta(days=365 * history_years)).strftime("%Y-%m-%d")
-                start_day_label = start_day
-                ohlcv = fdr.DataReader(code, start_day)
-        except Exception as e:
-            st.error(f"시세 데이터 조회 오류 ({name} / {code}): {e}")
-            st.stop()
+        st.markdown("#### 🏢 회사 개요 및 영위사업")
+        c_info1, c_info2, c_info3 = st.columns(3)
+        c_info1.metric("사업분야 / 시장", f"{sector_txt} · {market}")
+        c_info2.metric("대표이사", ceo_txt)
+        c_info3.metric("설립일 / 결산월", f"{est_txt} / {profile.get('acc_mt') or '-'}월")
+        if profile.get("adres"):
+            st.caption(f"📍 본사 주소: {profile['adres']}")
+        if home_url:
+            st.caption(f"🌐 홈페이지: [{home_url}]({home_url})")
+        st.caption(
+            f"📝 **영위사업 요약:** {name}({code})은 {sector_txt} 영역에 속한 기업으로, "
+            f"하단 DART 사업보고서 재무제표와 공시 원문에서 세부 제품군 및 매출 구성을 확인할 수 있습니다."
+        )
 
-        if ohlcv is None or ohlcv.empty:
-            st.warning(f"'{name} ({code})'의 시세 데이터가 0건으로 반환되었습니다. (조회 시작일: {start_day_label})")
-            st.stop()
+        p_info_tab = fetch_kis_price_info(code) if (KIS_APP_KEY and KIS_APP_SECRET) else {}
+        per = float(p_info_tab.get("per", 0) or 0)
+        pbr = float(p_info_tab.get("pbr", 0) or 0)
+        eps = float(p_info_tab.get("eps", 0) or 0)
+        bps = float(p_info_tab.get("bps", 0) or 0)
 
-        df_daily_ind = add_technical_indicators(ohlcv, params)
-        _, m = evaluate_rebound_signals(df_daily_ind)
+        fc1, fc2, fc3, fc4 = st.columns(4)
+        fc1.metric("PER (주가수익비율)", f"{per:.2f}배" if per > 0 else "-", help="주가를 1주당 순이익(EPS)으로 나눈 값.")
+        fc2.metric("PBR (주가순자산비율)", f"{pbr:.2f}배" if pbr > 0 else "-", help="주가를 1주당 순자산(BPS)으로 나눈 값.")
+        fc3.metric("EPS (주당순이익)", f"{eps:,.0f}원" if eps != 0 else "-", help="기업이 1년 동안 주식 1주당 벌어들인 순이익.")
+        fc4.metric("BPS (주당순자산)", f"{bps:,.0f}원" if bps > 0 else "-", help="회사가 가진 순자산을 주식 수로 나눈 값.")
 
-        last_close = int(df_daily_ind["Close"].iloc[-1])
-        prev_close = int(df_daily_ind["Close"].iloc[-2]) if len(df_daily_ind) >= 2 else last_close
-        chg_val = last_close - prev_close
-        chg_pct = (chg_val / prev_close) * 100 if prev_close > 0 else 0.0
+        fair_per10 = round_to_krx_tick(eps * 10) if eps > 0 else 0
+        fair_graham = round_to_krx_tick((22.5 * eps * bps) ** 0.5) if (eps > 0 and bps > 0) else 0
+        st.markdown("#### 💡 간이 적정주가 (참고용)")
+        gc1, gc2, gc3 = st.columns(3)
+        gc1.metric("현재가", f"{last_close:,}원")
+        gc2.metric("수익가치 (EPS × 10배)", f"{fair_per10:,}원" if fair_per10 > 0 else "-")
+        gc3.metric("그레이엄 적정가", f"{fair_graham:,}원" if fair_graham > 0 else "-", help="보수적 가치투자 공식: √(22.5 × EPS × BPS)")
 
-        lv = calc_dynamic_price_levels(df_daily_ind, vp_lookback=120)
+        with st.expander("📖 PER · PBR · EPS · BPS · ROE · 부채비율 쉬운 설명 보기", expanded=False):
+            st.markdown("""
+            * **PER (주가수익비율 = 주가 ÷ EPS):** 지금 주가가 1년 벌어들인 이익의 몇 배인가를 나타냅니다.
+            * **PBR (주가순자산비율 = 주가 ÷ BPS):** 회사가 가진 순자산 대비 주가가 몇 배인가입니다.
+            * **EPS (주당순이익):** 주식 1주가 1년 동안 번 순이익입니다.
+            * **BPS (주당순자산):** 청산 시 주식 1주에 돌아가는 자산입니다.
+            * **ROE (자기자본이익률):** 자본 대비 이익률입니다.
+            * **부채비율:** 자기자본 대비 빚의 비율입니다.
+            """)
 
-        render_live_header(code, name, market, marcap, last_close, chg_val, chg_pct)
-
-        fav_list = saved_s.get("favorites", [])
-        is_fav = name in fav_list
-        if st.button("💔 즐겨찾기 해제" if is_fav else "⭐ 즐겨찾기에 추가", key=f"toggle_fav_{code}"):
-            if is_fav:
-                fav_list.remove(name)
-            else:
-                fav_list.append(name)
-            saved_s["favorites"] = fav_list
-            save_user_settings(saved_s, uid)
-            st.rerun()
-
-        positions = saved_s.setdefault("positions", {})
-        my_pos = positions.get(code, {"avg_price": 0, "qty": 0})
-
-        with st.expander(f"💰 내 매수 정보 입력 ({name})", expanded=(my_pos.get("avg_price", 0) > 0)):
-            p_c1, p_c2, p_c3 = st.columns([1.2, 1.0, 0.8])
-            with p_c1:
-                in_avg = st.number_input("내 매수단가 (원)", min_value=0, step=100, value=int(my_pos.get("avg_price", 0)), key=f"avg_{code}")
-            with p_c2:
-                in_qty = st.number_input("보유 수량 (주)", min_value=0, step=1, value=int(my_pos.get("qty", 0)), key=f"qty_{code}")
-            with p_c3:
-                st.write("")
-                if st.button("저장", key=f"save_pos_{code}", use_container_width=True):
-                    if in_avg > 0 and in_qty > 0:
-                        positions[code] = {"avg_price": int(in_avg), "qty": int(in_qty)}
-                    else:
-                        positions.pop(code, None)
-                    saved_s["positions"] = positions
-                    save_user_settings(saved_s, uid)
-                    st.rerun()
-
-        dd_txt = f"{m['Drawdown_20']:.1f}%" if pd.notna(m.get("Drawdown_20")) else "-"
-        vr_txt = f"{m['Vol_Ratio5']:.2f}배" if pd.notna(m.get("Vol_Ratio5")) else "-"
-
-        my_avg = int(positions.get(code, {}).get("avg_price", 0))
-        my_qty = int(positions.get(code, {}).get("qty", 0))
-        my_buy_total = my_avg * my_qty
-        my_eval_total = last_close * my_qty
-        my_pnl = my_eval_total - my_buy_total
-        my_pnl_pct = ((last_close - my_avg) / my_avg * 100) if my_avg > 0 else 0.0
-
-        if my_buy_total > 0:
-            col1, col2, col3, col4, col5 = st.columns(5)
-            col1.metric("내 매수금액", f"{my_buy_total:,}원", f"{my_avg:,}원 × {my_qty:,}주")
-            col2.metric("평가손익 / 수익률", f"{my_pnl:+,}원", f"{my_pnl_pct:+.2f}%")
-            col3.metric("20일 낙폭", dd_txt)
-            col4.metric(f"손절가({lv['stop_label']})", f"{lv['stop_loss']:,}원", f"{lv['stop_pct']:+.1f}%")
-            col5.metric(f"1차 목표가({lv['target_label']})", f"{lv['target_price']:,}원", f"{lv['target_pct']:+.1f}% · 손익비 1:{lv['rr_ratio']}")
-        else:
-            col1, col2, col3, col4 = st.columns(4)
-            col1.metric("20일 낙폭", dd_txt)
-            col2.metric(f"손절가({lv['stop_label']})", f"{lv['stop_loss']:,}원", f"{lv['stop_pct']:+.1f}%")
-            col3.metric(f"1차 목표가({lv['target_label']})", f"{lv['target_price']:,}원", f"{lv['target_pct']:+.1f}% · 손익비 1:{lv['rr_ratio']}")
-            col4.metric("수급배수(5일)", vr_txt)
-
-        render_live_signal_banner(code, ohlcv, params, market, market_indices, sensitivity=entry_sensitivity)
-
-        tab1, tab3, tab4, tab5, tab6, tab7 = st.tabs([
-            "📉 1. MTS 통합 차트",
-            "📊 2. 기본적 분석 (DART)",
-            "🧠 3. 심리적 분석 (뉴스)",
-            "🧪 4. 100점 백테스팅",
-            "🎯 5. 3대 타점 백테스팅",
-            "🔥 6. 기준봉 눌림 백테스팅",
-        ])
-
-        with tab1:
-            tf_opts = ["일", "주", "월"]
-            tf_idx = tf_opts.index(saved_s["timeframe"]) if saved_s["timeframe"] in tf_opts else 0
-            pl_opts = ["1개월", "3개월", "6개월", "1년", "전체"]
-            pl_idx = pl_opts.index(saved_s["period_label"]) if saved_s["period_label"] in pl_opts else 1
-
-            ctrl1, ctrl2, ctrl3 = st.columns([0.9, 1.8, 0.9])
-            with ctrl1:
-                timeframe = st.radio("봉 주기", tf_opts, index=tf_idx, horizontal=True, label_visibility="collapsed")
-                if timeframe != saved_s["timeframe"]:
-                    saved_s["timeframe"] = timeframe
-                    save_user_settings(saved_s, uid)
-            with ctrl2:
-                period_label = st.radio("표시 기간", pl_opts, index=pl_idx, horizontal=True, label_visibility="collapsed")
-                if period_label != saved_s["period_label"]:
-                    saved_s["period_label"] = period_label
-                    save_user_settings(saved_s, uid)
-            with ctrl3:
-                if st.button("🔄 차트 최신가 반영", use_container_width=True):
-                    st.rerun()
-
-            saved_opts = [o for o in saved_s.get("show_opts", ALL_CHART_OPTS) if o in ALL_CHART_OPTS]
-            show_opts = st.multiselect(
-                "표시 항목 및 보조지표 ON/OFF",
-                ALL_CHART_OPTS,
-                default=saved_opts if saved_opts else ALL_CHART_OPTS,
-                label_visibility="collapsed",
-            )
-            if show_opts != saved_s.get("show_opts"):
-                saved_s["show_opts"] = show_opts
-                save_user_settings(saved_s, uid)
-
-            tf_len = len(resample_ohlcv(ohlcv, timeframe))
-            period_bars = (
-                {"1개월": 22, "3개월": 65, "6개월": 125, "1년": 250, "전체": max(1, tf_len)}[period_label]
-                if timeframe == "일"
-                else (
-                    {"1개월": 5, "3개월": 13, "6개월": 26, "1년": 52, "전체": max(1, tf_len)}[period_label]
-                    if timeframe == "주"
-                    else {"1개월": 3, "3개월": 6, "6개월": 12, "1년": 24, "전체": max(1, tf_len)}[period_label]
-                )
-            )
-
-            inv_df = fetch_kis_investor_df(code)
-
-            render_live_chart_section(
-                code=code,
-                ohlcv_df=ohlcv,
-                params=params,
-                market=market,
-                index_dict=market_indices,
-                timeframe=timeframe,
-                period_bars=period_bars,
-                show_opts=show_opts,
-                inv_df=inv_df,
-                history_years=history_years,
-                rsi_period=rsi_period,
-                rsi_sig=rsi_sig,
-                stoch_k=stoch_k,
-                stoch_smooth_k=stoch_smooth_k,
-                stoch_d=stoch_d,
-                sensitivity=entry_sensitivity,
-            )
-
-            st.markdown("#### 🏦 외국인 · 기관 · 개인 순매수 동향 (KIS REST API)")
-            if inv_df is not None and not inv_df.empty and "frgn_ntby_qty" in inv_df.columns:
-                show_inv = inv_df.copy().head(15)
-                for col in ["prsn_ntby_qty", "frgn_ntby_qty", "orgn_ntby_qty"]:
-                    if col in show_inv.columns:
-                        show_inv[col] = pd.to_numeric(show_inv[col], errors="coerce").fillna(0).astype(int)
-
-                f5 = int(show_inv["frgn_ntby_qty"].head(5).sum()) if "frgn_ntby_qty" in show_inv.columns else 0
-                o5 = int(show_inv["orgn_ntby_qty"].head(5).sum()) if "orgn_ntby_qty" in show_inv.columns else 0
-                p5 = int(show_inv["prsn_ntby_qty"].head(5).sum()) if "prsn_ntby_qty" in show_inv.columns else 0
-
-                ic1, ic2, ic3 = st.columns(3)
-                ic1.metric("최근 5일 외국인", f"{f5:+,}주")
-                ic2.metric("최근 5일 기관", f"{o5:+,}주")
-                ic3.metric("최근 5일 개인", f"{p5:+,}주")
-
-                st.markdown("##### 📐 기간별 외인·기관 추정 평균단가 (순매수 가중평균)")
-                avg_info = calc_investor_avg_prices(inv_df)
-                avg_df = pd.DataFrame(avg_info["rows"])
+        st.markdown("#### 🧾 최근 5개년 재무제표 요약 (DART 사업보고서)")
+        if dart:
+            with st.spinner("최근 5개년 재무제표를 불러오는 중..."):
+                fs_hist = fetch_dart_financial_history(code, years=5)
+            if not fs_hist.empty:
                 st.dataframe(
-                    avg_df,
+                    fs_hist,
                     use_container_width=True,
                     hide_index=True,
                     column_config={
-                        "외인 순매수(주)": st.column_config.NumberColumn("외인 순매수(주)", format="%+,d"),
-                        "외인 추정 평균단가": st.column_config.NumberColumn("외인 추정 평균단가", format="%,d"),
-                        "기관 순매수(주)": st.column_config.NumberColumn("기관 순매수(주)", format="%+,d"),
-                        "기관 추정 평균단가": st.column_config.NumberColumn("기관 추정 평균단가", format="%,d"),
+                        "매출액(억)": st.column_config.NumberColumn("매출액(억)", format="%,d"),
+                        "영업이익(억)": st.column_config.NumberColumn("영업이익(억)", format="%,d"),
+                        "영업이익 증가율(%)": st.column_config.NumberColumn("영업이익 증가율(%)", format="%.1f%%"),
+                        "당기순이익(억)": st.column_config.NumberColumn("당기순이익(억)", format="%,d"),
+                        "부채비율(%)": st.column_config.NumberColumn("부채비율(%)", format="%.1f%%"),
+                        "ROE(%)": st.column_config.NumberColumn("ROE(%)", format="%.1f%%"),
                     },
                 )
-                if avg_info["available_days"] < 65:
-                    st.caption(f"※ KIS 일별 응답이 최근 {avg_info['available_days']}거래일치만 제공되어 3개월 구간은 보유 중인 데이터 범위로 집계되었습니다.")
-
-                cols_map = {
-                    "stck_bsop_date": "일자",
-                    "stck_clpr": "종가",
-                    "frgn_ntby_qty": "외국인 순매수(주)",
-                    "orgn_ntby_qty": "기관 순매수(주)",
-                    "prsn_ntby_qty": "개인 순매수(주)",
-                }
-                valid_cols = [c for c in cols_map if c in show_inv.columns]
-                st.dataframe(
-                    show_inv[valid_cols].rename(columns=cols_map),
-                    use_container_width=True,
-                    hide_index=True,
-                )
             else:
-                st.info("KIS REST API 키가 연결되어 있지 않거나 장외 시간/조회 제한으로 수급 데이터를 불러오지 못했습니다.")
+                st.info("DART에 등록된 최근 5개년 사업보고서 재무데이터를 불러오지 못했습니다.")
+        else:
+            st.warning("DART API 연결이 지연되었거나 키(`DART_API_KEY`)가 Secrets에 설정되어 있지 않습니다.")
 
-        with tab3:
-            st.subheader(f"📊 {name} ({code}) 기본적 분석 & 재무상태")
-
-            profile = fetch_dart_company_profile(code)
-            sector_txt = sector_meta or (f"업종코드 {profile.get('induty_code')}" if profile.get("induty_code") else market)
-            ceo_txt = profile.get("ceo_nm") or "-"
-            est_dt = profile.get("est_dt") or ""
-            est_txt = f"{est_dt[:4]}-{est_dt[4:6]}-{est_dt[6:8]}" if len(est_dt) == 8 else "-"
-            home_url = profile.get("hm_url") or ""
-            if home_url and not home_url.startswith("http"):
-                home_url = f"https://{home_url}"
-
-            st.markdown("#### 🏢 회사 개요 및 영위사업")
-            c_info1, c_info2, c_info3 = st.columns(3)
-            c_info1.metric("사업분야 / 시장", f"{sector_txt} · {market}")
-            c_info2.metric("대표이사", ceo_txt)
-            c_info3.metric("설립일 / 결산월", f"{est_txt} / {profile.get('acc_mt') or '-'}월")
-            if profile.get("adres"):
-                st.caption(f"📍 본사 주소: {profile['adres']}")
-            if home_url:
-                st.caption(f"🌐 홈페이지: [{home_url}]({home_url})")
-            st.caption(
-                f"📝 **영위사업 요약:** {name}({code})은 {sector_txt} 영역에 속한 기업으로, "
-                f"하단 DART 사업보고서 재무제표와 공시 원문에서 세부 제품군 및 매출 구성을 확인할 수 있습니다."
-            )
-
-            p_info_tab = fetch_kis_price_info(code) if (KIS_APP_KEY and KIS_APP_SECRET) else {}
-            per = float(p_info_tab.get("per", 0) or 0)
-            pbr = float(p_info_tab.get("pbr", 0) or 0)
-            eps = float(p_info_tab.get("eps", 0) or 0)
-            bps = float(p_info_tab.get("bps", 0) or 0)
-
-            fc1, fc2, fc3, fc4 = st.columns(4)
-            fc1.metric("PER (주가수익비율)", f"{per:.2f}배" if per > 0 else "-", help="주가를 1주당 순이익(EPS)으로 나눈 값.")
-            fc2.metric("PBR (주가순자산비율)", f"{pbr:.2f}배" if pbr > 0 else "-", help="주가를 1주당 순자산(BPS)으로 나눈 값.")
-            fc3.metric("EPS (주당순이익)", f"{eps:,.0f}원" if eps != 0 else "-", help="기업이 1년 동안 주식 1주당 벌어들인 순이익.")
-            fc4.metric("BPS (주당순자산)", f"{bps:,.0f}원" if bps > 0 else "-", help="회사가 가진 순자산을 주식 수로 나눈 값.")
-
-            fair_per10 = round_to_krx_tick(eps * 10) if eps > 0 else 0
-            fair_graham = round_to_krx_tick((22.5 * eps * bps) ** 0.5) if (eps > 0 and bps > 0) else 0
-            st.markdown("#### 💡 간이 적정주가 (참고용)")
-            gc1, gc2, gc3 = st.columns(3)
-            gc1.metric("현재가", f"{last_close:,}원")
-            gc2.metric("수익가치 (EPS × 10배)", f"{fair_per10:,}원" if fair_per10 > 0 else "-")
-            gc3.metric("그레이엄 적정가", f"{fair_graham:,}원" if fair_graham > 0 else "-", help="보수적 가치투자 공식: √(22.5 × EPS × BPS)")
-
-            with st.expander("📖 PER · PBR · EPS · BPS · ROE · 부채비율 쉬운 설명 보기", expanded=False):
-                st.markdown("""
-                * **PER (주가수익비율 = 주가 ÷ EPS):** 지금 주가가 1년 벌어들인 이익의 몇 배인가를 나타냅니다.
-                * **PBR (주가순자산비율 = 주가 ÷ BPS):** 회사가 가진 순자산 대비 주가가 몇 배인가입니다.
-                * **EPS (주당순이익):** 주식 1주가 1년 동안 번 순이익입니다.
-                * **BPS (주당순자산):** 청산 시 주식 1주에 돌아가는 자산입니다.
-                * **ROE (자기자본이익률):** 자본 대비 이익률입니다.
-                * **부채비율:** 자기자본 대비 빚의 비율입니다.
-                """)
-
-            st.markdown("#### 🧾 최근 5개년 재무제표 요약 (DART 사업보고서)")
-            if dart:
-                with st.spinner("최근 5개년 재무제표를 불러오는 중..."):
-                    fs_hist = fetch_dart_financial_history(code, years=5)
-                if not fs_hist.empty:
-                    st.dataframe(
-                        fs_hist,
-                        use_container_width=True,
-                        hide_index=True,
-                        column_config={
-                            "매출액(억)": st.column_config.NumberColumn("매출액(억)", format="%,d"),
-                            "영업이익(억)": st.column_config.NumberColumn("영업이익(억)", format="%,d"),
-                            "영업이익 증가율(%)": st.column_config.NumberColumn("영업이익 증가율(%)", format="%.1f%%"),
-                            "당기순이익(억)": st.column_config.NumberColumn("당기순이익(억)", format="%,d"),
-                            "부채비율(%)": st.column_config.NumberColumn("부채비율(%)", format="%.1f%%"),
-                            "ROE(%)": st.column_config.NumberColumn("ROE(%)", format="%.1f%%"),
-                        },
-                    )
-                else:
-                    st.info("DART에 등록된 최근 5개년 사업보고서 재무데이터를 불러오지 못했습니다.")
-            else:
-                st.warning("DART API 연결이 지연되었거나 키(`DART_API_KEY`)가 Secrets에 설정되어 있지 않습니다.")
-
-            st.markdown("#### 📄 최근 DART 공시 (60일)")
-            if dart:
-                try:
-                    df_dart = dart.list(code, start=(datetime.now() - timedelta(days=60)).strftime("%Y-%m-%d"))
-                    if df_dart is not None and not df_dart.empty:
-                        disp_df = df_dart[["rcept_dt", "report_nm", "flr_nm", "rcept_no"]].head(15).copy()
-                        disp_df["원문 링크"] = disp_df["rcept_no"].apply(lambda x: f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={x}")
-                        st.dataframe(disp_df[["rcept_dt", "report_nm", "flr_nm", "원문 링크"]], column_config={"rcept_dt": "접수일", "report_nm": "공시명", "flr_nm": "제출인", "원문 링크": st.column_config.LinkColumn("공시 원문", display_text="내용 보기")}, use_container_width=True, hide_index=True)
-                    else:
-                        st.info("최근 60일 내 주요 DART 공시가 없습니다.")
-                except Exception as e:
-                    st.warning(f"DART 공시 조회 오류: {e}")
-
-        with tab4:
-            st.subheader("최신 뉴스 및 투자 심리 간이 진단")
-            headers = {"User-Agent": "Mozilla/5.0"}
-            news_items = []
+        st.markdown("#### 📄 최근 DART 공시 (60일)")
+        if dart:
             try:
-                res = requests.get(f"https://finance.naver.com/item/news_news.nhn?code={code}", headers=headers, timeout=10)
-                res.encoding = "euc-kr"
-                soup = BeautifulSoup(res.text, "html.parser")
-                for t in soup.select("td.title a")[:10]:
-                    href = t.get("href", "")
-                    news_items.append((t.text.strip(), href if href.startswith("http") else f"https://finance.naver.com{href}"))
+                df_dart = dart.list(code, start=(datetime.now() - timedelta(days=60)).strftime("%Y-%m-%d"))
+                if df_dart is not None and not df_dart.empty:
+                    disp_df = df_dart[["rcept_dt", "report_nm", "flr_nm", "rcept_no"]].head(15).copy()
+                    disp_df["원문 링크"] = disp_df["rcept_no"].apply(lambda x: f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={x}")
+                    st.dataframe(disp_df[["rcept_dt", "report_nm", "flr_nm", "원문 링크"]], column_config={"rcept_dt": "접수일", "report_nm": "공시명", "flr_nm": "제출인", "원문 링크": st.column_config.LinkColumn("공시 원문", display_text="내용 보기")}, use_container_width=True, hide_index=True)
+                else:
+                    st.info("최근 60일 내 주요 DART 공시가 없습니다.")
+            except Exception as e:
+                st.warning(f"DART 공시 조회 오류: {e}")
+
+    with tab4:
+        st.subheader("최신 뉴스 및 투자 심리 간이 진단")
+        headers = {"User-Agent": "Mozilla/5.0"}
+        news_items = []
+        try:
+            res = requests.get(f"https://finance.naver.com/item/news_news.nhn?code={code}", headers=headers, timeout=10)
+            res.encoding = "euc-kr"
+            soup = BeautifulSoup(res.text, "html.parser")
+            for t in soup.select("td.title a")[:10]:
+                href = t.get("href", "")
+                news_items.append((t.text.strip(), href if href.startswith("http") else f"https://finance.naver.com{href}"))
+        except Exception:
+            pass
+        if not news_items:
+            try:
+                res_rss = requests.get(f"https://news.google.com/rss/search?q={quote(name + ' 주가')}&hl=ko&gl=KR&ceid=KR:ko", headers=headers, timeout=10)
+                soup_rss = BeautifulSoup(res_rss.text, "xml")
+                for item in soup_rss.select("item")[:10]:
+                    if item.title and item.link:
+                        news_items.append((item.title.text.strip(), item.link.text.strip()))
             except Exception:
                 pass
-            if not news_items:
-                try:
-                    res_rss = requests.get(f"https://news.google.com/rss/search?q={quote(name + ' 주가')}&hl=ko&gl=KR&ceid=KR:ko", headers=headers, timeout=10)
-                    soup_rss = BeautifulSoup(res_rss.text, "xml")
-                    for item in soup_rss.select("item")[:10]:
-                        if item.title and item.link:
-                            news_items.append((item.title.text.strip(), item.link.text.strip()))
-                except Exception:
-                    pass
-            pos_words = ["상승", "급등", "신고가", "수주", "계약", "호조", "흑자", "성장", "돌파", "기대", "상향", "매수", "반등", "회복", "개선", "최고"]
-            neg_words = ["하락", "급락", "적자", "우려", "악재", "하향", "감소", "부진", "둔화", "리스크", "매도", "유상증자", "손실", "급감"]
-            pos_cnt = sum(sum(1 for w in pos_words if w in title_text) for title_text, _ in news_items)
-            neg_cnt = sum(sum(1 for w in neg_words if w in title_text) for title_text, _ in news_items)
-            sentiment_ratio = (pos_cnt / (pos_cnt + neg_cnt)) * 100 if (pos_cnt + neg_cnt) > 0 else 50
-            st.progress(int(sentiment_ratio), text=f"뉴스 긍정 심리 지수: {sentiment_ratio:.0f}% (긍정 {pos_cnt}건 / 부정 {neg_cnt}건)")
-            for title_text, link in news_items:
-                st.markdown(f"- [{title_text}]({link})")
-
-        with tab5:
-            st.subheader(f"🧪 {name} ({code}) — 100점 로직 백테스팅 (6개월)")
-            st.caption("※ t일 종가로 점수를 계산하고, t+1일 시가에 매수하며 거래비용(0.25%)을 차감합니다.")
-            bt_c1, bt_c2 = st.columns(2)
-            with bt_c1:
-                bt_thresh = st.slider("진입 기준 점수", 35, 80, 50, step=5, key="bt_thresh")
-            with bt_c2:
-                bt_hold = st.selectbox("최대 보유 기간(거래일)", [5, 10, 20], index=1, format_func=lambda x: f"{x}거래일", key="bt_hold")
-
-            trades, bt_sum = run_100pt_backtest(ohlcv, score_threshold=bt_thresh, hold_days=bt_hold)
-            if "message" in bt_sum:
-                st.info(bt_sum["message"])
-            else:
-                k1, k2, k3, k4, k5 = st.columns(5)
-                k1.metric("총 매매 횟수", f"{bt_sum['total_trades']}회")
-                k2.metric("승률", f"{bt_sum['win_rate']}%")
-                k3.metric("평균 수익률", f"{bt_sum['avg_ret']:+.2f}%")
-                k4.metric("손익비(PF)", f"{bt_sum['profit_factor']}")
-                k5.metric("누적 MDD", f"{bt_sum['mdd']}%")
-                st.dataframe(pd.DataFrame(trades), use_container_width=True, hide_index=True)
-
-        with tab6:
-            st.subheader(f"🎯 {name} ({code}) — 고승률 3대 타점 백테스팅 (민감도: {entry_sensitivity})")
-            st.caption("※ 지수 20일선 필터, ATR 변동성 손절/익절, +5% 분할 익절 후 본전 보호를 켜고 끄며 비교해 보세요.")
-
-            opt1, opt2, opt3 = st.columns(3)
-            with opt1:
-                eb_use_mkt = st.checkbox("① 지수 20일선 상승장 필터", value=True, key="eb_use_mkt")
-            with opt2:
-                eb_use_atr = st.checkbox("② ATR 변동성 손절/목표가", value=True, key="eb_use_atr")
-            with opt3:
-                eb_use_ptp = st.checkbox("③ +5% 절반익절 + 본전보호", value=True, key="eb_use_ptp")
-
-            eb1, eb2, eb3, eb4 = st.columns([1.4, 1.0, 1.0, 1.0])
-            with eb1:
-                eb_types = st.multiselect("테스트할 타점", ["눌림목", "POC돌파", "낙폭반등"], default=["눌림목", "POC돌파", "낙폭반등"], key="eb_types")
-            with eb2:
-                eb_lookback = st.selectbox("테스트 기간", [125, 250, 500], index=1, format_func=lambda x: f"최근 {x}거래일", key="eb_lookback")
-            with eb3:
-                eb_hold = st.selectbox("최대 보유일", [5, 10, 20], index=1, format_func=lambda x: f"{x}거래일", key="eb_hold")
-            with eb4:
-                eb_min_rr = st.slider("최소 손익비", 0.5, 3.0, 1.0, step=0.1, key="eb_min_rr")
-
-            et_trades, et_sum, et_by_type = run_entry_timing_backtest(
-                df_daily_ind,
-                market_name=market,
-                index_dict=market_indices,
-                lookback_days=eb_lookback,
-                hold_days=eb_hold,
-                min_rr=eb_min_rr,
-                selected_types=eb_types,
-                use_market_filter=eb_use_mkt,
-                use_atr=eb_use_atr,
-                use_partial_tp=eb_use_ptp,
-                sensitivity=entry_sensitivity,
-            )
-            if "message" in et_sum:
-                st.info(et_sum["message"])
-            else:
-                ek1, ek2, ek3, ek4, ek5 = st.columns(5)
-                ek1.metric("총 매매 횟수", f"{et_sum['total_trades']}회")
-                ek2.metric("승률", f"{et_sum['win_rate']}%")
-                ek3.metric("평균 수익률", f"{et_sum['avg_ret']:+.2f}%")
-                ek4.metric("손익비(PF)", f"{et_sum['profit_factor']}")
-                ek5.metric("누적 MDD", f"{et_sum['mdd']}%")
-
-                if not et_by_type.empty:
-                    st.markdown("#### 📊 타점 유형별 성과 비교")
-                    st.dataframe(et_by_type, use_container_width=True, hide_index=True)
-
-                st.markdown("#### 📋 상세 매매 내역")
-                st.dataframe(pd.DataFrame(et_trades), use_container_width=True, hide_index=True)
-
-        with tab7:
-            st.subheader(f"🔥 {name} ({code}) — 2~3일 스윙 기준봉 눌림목 백테스팅 (민감도: {entry_sensitivity})")
-            st.caption("※ 기준봉 이후 거래량이 줄어든 1차/2차 눌림 타점에 t+1일 시가 진입, 기준봉 시가 이탈 시 손절, 전고점(또는 +6%) 도달 시 익절하는 테스트입니다.")
-
-            bc_c1, bc_c2, bc_c3 = st.columns(3)
-            with bc_c1:
-                bc_bt_lookback = st.selectbox("테스트 기간", [125, 250, 500], index=1, format_func=lambda x: f"최근 {x}거래일", key="bc_bt_lb")
-            with bc_c2:
-                bc_bt_hold = st.selectbox("최대 보유일", [2, 3, 5], index=1, format_func=lambda x: f"{x}거래일", key="bc_bt_hold")
-            with bc_c3:
-                bc_bt_mkt = st.checkbox("지수 20일선 상승장 필터", value=True, key="bc_bt_mkt")
-
-            bc_trades, bc_sum = run_base_candle_backtest(
-                df_daily_ind,
-                market_name=market,
-                index_dict=market_indices,
-                lookback_days=bc_bt_lookback,
-                hold_days=bc_bt_hold,
-                use_market_filter=bc_bt_mkt,
-                sensitivity=entry_sensitivity,
-            )
-            if "message" in bc_sum:
-                st.info(bc_sum["message"])
-            else:
-                bk1, bk2, bk3, bk4, bk5 = st.columns(5)
-                bk1.metric("총 매매 횟수", f"{bc_sum['total_trades']}회")
-                bk2.metric("승률", f"{bc_sum['win_rate']}%")
-                bk3.metric("평균 수익률", f"{bc_sum['avg_ret']:+.2f}%")
-                bk4.metric("손익비(PF)", f"{bc_sum['profit_factor']}")
-                bk5.metric("누적 MDD", f"{bc_sum['mdd']}%")
-                st.dataframe(pd.DataFrame(bc_trades), use_container_width=True, hide_index=True)
+        pos_words = ["상승", "급등", "신고가", "수주", "계약", "호조", "흑자", "성장", "돌파", "기대", "상향", "매수", "반등", "회복", "개선", "최고"]
+        neg_words = ["하락", "급락", "적자", "우려", "악재", "하향", "감소", "부진", "둔화", "리스크", "매도", "유상증자", "손실", "급감"]
+        pos_cnt = sum(sum(1 for w in pos_words if w in title_text) for title_text, _ in news_items)
+        neg_cnt = sum(sum(1 for w in neg_words if w in title_text) for title_text, _ in news_items)
+        sentiment_ratio = (pos_cnt / (pos_cnt + neg_cnt)) * 100 if (pos_cnt + neg_cnt) > 0 else 50
+        st.progress(int(sentiment_ratio), text=f"뉴스 긍정 심리 지수: {sentiment_ratio:.0f}% (긍정 {pos_cnt}건 / 부정 {neg_cnt}건)")
+        for title_text, link in news_items:
+            st.markdown
