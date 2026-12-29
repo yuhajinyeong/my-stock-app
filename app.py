@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 from urllib.parse import quote
@@ -316,31 +317,142 @@ def calc_investor_avg_prices(inv_df: pd.DataFrame) -> dict:
     return {"rows": rows, "available_days": len(d)}
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
-def fetch_dart_company_profile(code: str) -> dict:
-    if not dart:
-        return {}
+def resolve_dart_corp_code(code: str, name: str = "") -> str | None:
+    if dart is None:
+        return None
     try:
         info = dart.company(code)
-        if not info:
-            return {}
-        return {
-            "corp_name": info.get("corp_name", ""),
-            "ceo_nm": info.get("ceo_nm", ""),
-            "induty_code": info.get("induty_code", ""),
-            "hm_url": info.get("hm_url", ""),
-            "adres": info.get("adres", ""),
-            "est_dt": info.get("est_dt", ""),
-            "acc_mt": info.get("acc_mt", ""),
-        }
+        if info and info.get("corp_code"):
+            return str(info["corp_code"]).strip()
     except Exception:
-        return {}
+        pass
+    try:
+        corp_df = getattr(dart, "corp_codes", None)
+        if corp_df is not None and not corp_df.empty:
+            if "stock_code" in corp_df.columns:
+                hit = corp_df[corp_df["stock_code"].astype(str).str.strip() == str(code).strip()]
+                if not hit.empty:
+                    return str(hit["corp_code"].iloc[0]).strip()
+            if name and "corp_name" in corp_df.columns:
+                hit = corp_df[corp_df["corp_name"].astype(str).str.strip() == str(name).strip()]
+                if not hit.empty:
+                    return str(hit["corp_code"].iloc[0]).strip()
+    except Exception:
+        pass
+    return None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_naver_company_summary(code: str) -> dict:
+    out = {}
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        res = requests.get(f"https://finance.naver.com/item/main.naver?code={code}", headers=headers, timeout=8)
+        res.encoding = "euc-kr"
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        def _parse_num(txt):
+            if not txt:
+                return None
+            m = re.search(r"-?\d[\d,]*\.?\d*", txt.strip())
+            if not m:
+                return None
+            try:
+                return float(m.group(0).replace(",", ""))
+            except Exception:
+                return None
+
+        per_el = soup.select_one("#_per")
+        pbr_el = soup.select_one("#_pbr")
+        eps_el = soup.select_one("#_eps")
+        bps_el = soup.select_one("#_bps")
+        if per_el:
+            out["per"] = _parse_num(per_el.text)
+        if pbr_el:
+            out["pbr"] = _parse_num(pbr_el.text)
+        if eps_el:
+            out["eps"] = _parse_num(eps_el.text)
+        if bps_el:
+            out["bps"] = _parse_num(bps_el.text)
+
+        summary_ps = [p.get_text(" ", strip=True) for p in soup.select(".summary_info p") if p.get_text(strip=True)]
+        if summary_ps:
+            out["business_summary"] = " ".join(summary_ps)
+
+        res_c = requests.get(f"https://finance.naver.com/item/coinfo.naver?code={code}", headers=headers, timeout=8)
+        res_c.encoding = "euc-kr"
+        soup_c = BeautifulSoup(res_c.text, "html.parser")
+        for tr in soup_c.select("table tr"):
+            ths = [th.get_text(" ", strip=True) for th in tr.select("th")]
+            tds = [td.get_text(" ", strip=True) for td in tr.select("td")]
+            for h, v in zip(ths, tds):
+                if "대표이사" in h and v:
+                    out["ceo_nm"] = v
+                elif "업종" in h and v:
+                    out["sector"] = v
+                elif "설립" in h and v:
+                    out["est_dt"] = v
+                elif "결산" in h and v:
+                    out["acc_mt"] = v
+                elif "주소" in h and v:
+                    out["adres"] = v
+                elif "홈페이지" in h and v:
+                    out["hm_url"] = v
+    except Exception:
+        pass
+    return out
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def fetch_dart_financial_history(code: str, years: int = 5) -> pd.DataFrame:
+def fetch_dart_company_profile(code: str, name: str = "") -> dict:
+    profile = {}
+    if dart:
+        try:
+            info = dart.company(code)
+            if info:
+                profile = {
+                    "corp_code": str(info.get("corp_code", "")).strip(),
+                    "corp_name": info.get("corp_name", ""),
+                    "ceo_nm": info.get("ceo_nm", ""),
+                    "induty_code": info.get("induty_code", ""),
+                    "hm_url": info.get("hm_url", ""),
+                    "adres": info.get("adres", ""),
+                    "est_dt": info.get("est_dt", ""),
+                    "acc_mt": info.get("acc_mt", ""),
+                }
+        except Exception:
+            profile = {}
+
+    if not profile.get("corp_name") and DART_KEY:
+        corp_code = resolve_dart_corp_code(code, name)
+        if corp_code:
+            try:
+                res = requests.get(
+                    "https://opendart.fss.or.kr/api/company.json",
+                    params={"crtfc_key": DART_KEY, "corp_code": corp_code},
+                    timeout=8,
+                )
+                data = res.json() if res.status_code == 200 else {}
+                if data.get("status") == "000":
+                    profile = {
+                        "corp_code": corp_code,
+                        "corp_name": data.get("corp_name", ""),
+                        "ceo_nm": data.get("ceo_nm", ""),
+                        "induty_code": data.get("induty_code", ""),
+                        "hm_url": data.get("hm_url", ""),
+                        "adres": data.get("adres", ""),
+                        "est_dt": data.get("est_dt", ""),
+                        "acc_mt": data.get("acc_mt", ""),
+                    }
+            except Exception:
+                pass
+    return profile
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_dart_financial_history(code: str, years: int = 5) -> tuple[pd.DataFrame, str]:
     if not dart:
-        return pd.DataFrame()
+        return pd.DataFrame(), ""
 
     current_year = datetime.now().year
     rows = []
@@ -388,7 +500,88 @@ def fetch_dart_financial_history(code: str, years: int = 5) -> pd.DataFrame:
         except Exception:
             continue
 
-    return pd.DataFrame(rows)
+    if rows:
+        return pd.DataFrame(rows), "사업보고서(연간)"
+
+    # 신규 상장사 등 연간 보고서 미집계 시 최근 분기/반기 보고서 fallback
+    for y in (current_year, current_year - 1):
+        for reprt_code, label in [("11014", "3분기보고서"), ("11012", "반기보고서"), ("11013", "1분기보고서")]:
+            try:
+                fs = dart.finstate(code, y, reprt_code=reprt_code)
+                if fs is None or fs.empty:
+                    continue
+                if "fs_div" in fs.columns:
+                    cfs = fs[fs["fs_div"] == "CFS"]
+                    fs = cfs if not cfs.empty else fs
+
+                def get_amt_q(account_names):
+                    for nm in account_names:
+                        row = fs[fs["account_nm"].astype(str).str.contains(nm, na=False)]
+                        if not row.empty and "thstrm_amount" in row.columns:
+                            raw = str(row["thstrm_amount"].iloc[0]).replace(",", "").strip()
+                            try:
+                                return float(raw)
+                            except Exception:
+                                pass
+                    return None
+
+                rev = get_amt_q(["매출액", "영업수익"])
+                op = get_amt_q(["영업이익"])
+                ni = get_amt_q(["당기순이익"])
+                debt = get_amt_q(["부채총계"])
+                equity = get_amt_q(["자본총계"])
+                if any(v is not None for v in (rev, op, ni)):
+                    q_row = [{
+                        "사업연도": f"{y}년 ({label})",
+                        "매출액(억)": round(rev / 1e8, 0) if rev is not None else None,
+                        "영업이익(억)": round(op / 1e8, 0) if op is not None else None,
+                        "영업이익 증가율(%)": None,
+                        "당기순이익(억)": round(ni / 1e8, 0) if ni is not None else None,
+                        "부채비율(%)": round(debt / equity * 100.0, 1) if (debt is not None and equity and equity > 0) else None,
+                        "ROE(%)": round(ni / equity * 100.0, 1) if (ni is not None and equity and equity > 0) else None,
+                    }]
+                    return pd.DataFrame(q_row), label
+            except Exception:
+                continue
+
+    return pd.DataFrame(), ""
+
+
+def fetch_dart_disclosures_smart(code: str, name: str = "", days: int = 60) -> tuple[pd.DataFrame, str | None]:
+    start_dt_dash = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    start_dt_plain = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
+    last_err = None
+
+    if dart:
+        try:
+            df_dart = dart.list(code, start=start_dt_dash)
+            if df_dart is not None and not df_dart.empty:
+                return df_dart, None
+        except Exception as e:
+            last_err = str(e)
+
+    corp_code = resolve_dart_corp_code(code, name)
+    if DART_KEY and corp_code:
+        try:
+            res = requests.get(
+                "https://opendart.fss.or.kr/api/list.json",
+                params={
+                    "crtfc_key": DART_KEY,
+                    "corp_code": corp_code,
+                    "bgn_de": start_dt_plain,
+                    "page_count": 20,
+                },
+                timeout=8,
+            )
+            data = res.json() if res.status_code == 200 else {}
+            if data.get("status") == "000" and data.get("list"):
+                return pd.DataFrame(data["list"]), None
+            if data.get("status") == "013":
+                return pd.DataFrame(), None
+        except Exception as e:
+            last_err = str(e)
+
+    return pd.DataFrame(), last_err
 
 
 def start_kis_websocket(code):
@@ -530,37 +723,83 @@ def apply_live_price_to_df(df: pd.DataFrame, code: str) -> tuple[pd.DataFrame, s
     return d, live["time"]
 
 
-def hide_fixed_stock_bar():
-    components.html(
-        """
-        <script>
-        (function() {
-            const doc = window.parent ? window.parent.document : document;
-            const bar = doc.getElementById("mts-fixed-stock-bar");
-            if (bar) bar.style.display = "none";
-        })();
-        </script>
-        """,
-        height=0,
-    )
+def render_top_price_strip(target, df_krx):
+    if not target:
+        return
+    t_str = str(target).strip()
+    t_lower = t_str.lower()
+    if t_str.isdigit():
+        match = df_krx[df_krx["Code"].astype(str) == t_str]
+    else:
+        match = df_krx[df_krx["Name"].astype(str).str.lower() == t_lower]
+        if match.empty:
+            match = df_krx[df_krx["Name"].astype(str).str.lower().str.contains(t_lower, na=False, regex=False)]
+    if match.empty:
+        return
+
+    row = match.iloc[0]
+    code = str(row["Code"])
+    name = str(row["Name"])
+
+    mgr = get_kis_manager()
+    live = mgr["live_data"].get(code)
+    now_ts = time.time()
+
+    if live and (now_ts - live.get("ts", 0) < 5):
+        price, diff, rate, tag = live["price"], live["diff"], live["rate"], f"실시간 {live['time']}"
+    else:
+        p_info = fetch_kis_price_info(code) if (KIS_APP_KEY and KIS_APP_SECRET) else {}
+        if p_info and p_info.get("stck_prpr"):
+            price = int(p_info["stck_prpr"])
+            diff = int(p_info.get("prdy_vrss", 0))
+            rate = float(p_info.get("prdy_ctrt", 0.0))
+            tag = "KIS REST"
+        else:
+            try:
+                start_d = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d")
+                hist = fdr.DataReader(code, start_d)
+                if hist is not None and len(hist) >= 2:
+                    price = int(hist["Close"].iloc[-1])
+                    prev_p = int(hist["Close"].iloc[-2])
+                    diff = price - prev_p
+                    rate = (diff / prev_p * 100) if prev_p > 0 else 0.0
+                elif hist is not None and len(hist) == 1:
+                    price, diff, rate = int(hist["Close"].iloc[-1]), 0, 0.0
+                else:
+                    return
+            except Exception:
+                return
+            tag = "종가"
+
+    color = "#e53935" if diff > 0 else ("#1e88e5" if diff < 0 else "#475569")
+    sign = "▲" if diff > 0 else ("▼" if diff < 0 else "-")
+
+    bar_c1, bar_c2 = st.columns([0.9, 3.1])
+    with bar_c1:
+        if st.button("🏠 홈", key="top_strip_home_btn", use_container_width=True):
+            st.session_state["current_page"] = "home"
+            st.rerun()
+    with bar_c2:
+        st.markdown(
+            f"""
+            <div style="display:flex;align-items:center;gap:8px;padding:6px 10px;
+                        background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;flex-wrap:wrap;min-height:38px;">
+                <span style="font-weight:800;color:#0f172a;">{name}</span>
+                <span style="font-size:12px;color:#64748b;">{code} · {tag}</span>
+                <span style="margin-left:auto;font-weight:800;color:{color};">{price:,}원</span>
+                <span style="font-size:13px;font-weight:700;color:{color};">{sign} {abs(diff):,} ({rate:+.2f}%)</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
 
-# 화이트 모드 + 모바일 반응형 CSS + 종목 헤더 상단 고정
+# 화이트 모드 + 모바일 반응형 CSS
 st.markdown(
     """
 <style>
-    .stApp, section.main, [data-testid="stAppViewContainer"], [data-testid="stVerticalBlock"] {
-        overflow: visible !important;
-    }
     .stApp { background-color: #ffffff; color: #1a1f27; }
     [data-testid="stSidebar"] { background-color: #f7f9fc; }
-    .mts-sticky-stock-header {
-        position: sticky;
-        top: 46px;
-        z-index: 990;
-        background-color: #ffffff;
-        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
-    }
     div[data-testid="stMetric"] {
         background-color: #f8fafc;
         border: 1px solid #e5e9f0;
@@ -596,7 +835,6 @@ st.markdown(
             padding-left: 0.5rem !important;
             padding-right: 0.5rem !important;
         }
-        .mts-sticky-stock-header { top: 42px; }
         h1 { font-size: 1.3rem !important; }
         div[data-testid="stMetric"] { padding: 6px 8px !important; }
         div[data-testid="stMetricLabel"] p { font-size: 11px !important; }
@@ -2572,7 +2810,7 @@ def render_live_header(code, name, market, marcap, fallback_close, fallback_diff
 
     st.markdown(
         f"""
-        <div class="mts-sticky-stock-header" style="display:flex; align-items:baseline; gap:10px; padding:6px 4px 8px 4px; border-bottom:2px solid #e8edf2; margin-bottom:10px; flex-wrap:wrap;">
+        <div style="display:flex; align-items:baseline; gap:10px; padding:6px 4px 8px 4px; border-bottom:2px solid #e8edf2; margin-bottom:10px; flex-wrap:wrap;">
             <span style="font-size:24px; font-weight:800; color:#111827;">{name}</span>
             <span style="font-size:13px; color:#6b7280;">{code} · {market} · 시총 {marcap:,}억</span>
             <span style='font-size:12px; background:{badge_bg}; color:{badge_fg}; padding:2px 8px; border-radius:999px; font-weight:700;'>● {status_txt}</span>
@@ -2581,64 +2819,6 @@ def render_live_header(code, name, market, marcap, fallback_close, fallback_diff
         </div>
         """,
         unsafe_allow_html=True,
-    )
-
-    payload = json.dumps({
-        "code": str(code),
-        "name": str(name),
-        "price": f"{price:,}원",
-        "chg": f"{chg_sign} {abs(diff):,} ({rate:+.2f}%)",
-        "color": chg_color,
-        "badge": status_txt,
-        "badgeBg": badge_bg,
-        "badgeFg": badge_fg,
-    }, ensure_ascii=False)
-
-    components.html(
-        f"""
-        <script>
-        (function() {{
-            const data = {payload};
-            const doc = window.parent ? window.parent.document : document;
-            const id = "mts-fixed-stock-bar";
-            let bar = doc.getElementById(id);
-            if (!bar) {{
-                bar = doc.createElement("div");
-                bar.id = id;
-                bar.style.cssText = [
-                    "position:fixed", "top:46px", "left:0", "right:0", "z-index:99990",
-                    "display:none", "align-items:center", "gap:8px", "padding:7px 12px",
-                    "background:rgba(255,255,255,0.97)", "backdrop-filter:blur(6px)",
-                    "border-bottom:1px solid #cbd5e1", "box-shadow:0 3px 10px rgba(15,23,42,0.10)",
-                    "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif", "font-size:13px"
-                ].join(";");
-                doc.body.appendChild(bar);
-            }}
-            bar.dataset.code = data.code;
-            bar.innerHTML =
-                '<span style="font-weight:800;font-size:15px;color:#111827;">' + data.name + '</span>' +
-                '<span style="font-size:11px;color:#64748b;">' + data.code + '</span>' +
-                '<span style="font-size:10px;padding:1px 6px;border-radius:999px;font-weight:700;background:' + data.badgeBg + ';color:' + data.badgeFg + ';">' + data.badge + '</span>' +
-                '<span style="margin-left:auto;font-weight:800;font-size:15px;color:' + data.color + ';">' + data.price + '</span>' +
-                '<span style="font-weight:700;font-size:11px;color:' + data.color + ';">' + data.chg + '</span>';
-
-            function syncVisibility() {{
-                const target = doc.querySelector(".mts-sticky-stock-header");
-                if (!target) {{ bar.style.display = "none"; return; }}
-                const rect = target.getBoundingClientRect();
-                bar.style.display = (rect.bottom < 56 && rect.height > 0) ? "flex" : "none";
-            }}
-
-            if (!window.parent.__mtsFixedScrollBound) {{
-                window.parent.__mtsFixedScrollBound = true;
-                window.parent.addEventListener("scroll", syncVisibility, {{ passive: true }});
-                doc.addEventListener("scroll", syncVisibility, true);
-            }}
-            setTimeout(syncVisibility, 50);
-        }})();
-        </script>
-        """,
-        height=0,
     )
 
 
@@ -2674,6 +2854,10 @@ with nav3:
 df_krx = get_krx_list()
 index_start = (datetime.now() - timedelta(days=365 * 3)).strftime("%Y-%m-%d")
 market_indices = get_market_index_data(index_start)
+
+# 스캐너 결과/종목 상세 화면 상단 현재가 요약 줄 + 홈 버튼
+if st.session_state["current_page"] in ("detail", "scanner"):
+    render_top_price_strip(st.session_state["selected_target"], df_krx)
 
 with st.sidebar:
     st.header("👤 내 계정 (Supabase 영구 저장)")
@@ -3223,7 +3407,6 @@ if run_unified_btn:
 
 # ==================== [1] 홈 화면 ====================
 if st.session_state["current_page"] == "home":
-    hide_fixed_stock_bar()
     st.markdown("### ⭐ 내 즐겨찾기")
     fav_list = saved_s.get("favorites", [])
     if fav_list:
@@ -3291,7 +3474,6 @@ if st.session_state["current_page"] == "home":
 # ==================== [2] 스캐너 결과 화면 (표 유지 + 하단 상세 표시) ====================
 elif st.session_state["current_page"] == "scanner":
     if st.session_state["unified_results"] is None:
-        hide_fixed_stock_bar()
         st.info("왼쪽 사이드바(≫)에서 스캐너 전략을 선택하고 검색 버튼을 눌러주세요.")
     else:
         u_df = st.session_state["unified_results"]
@@ -3314,7 +3496,6 @@ elif st.session_state["current_page"] == "scanner":
                     st.rerun()
             st.divider()
         else:
-            hide_fixed_stock_bar()
             st.info(f"[{u_label}] 조건에 맞는 종목이 없습니다. 왼쪽 사이드바에서 조건을 완화해 보세요.")
 
 # ==================== [3] 개별 종목 상세 화면 (단독 + 스캐너 하단 공용) ====================
@@ -3338,7 +3519,7 @@ if st.session_state["current_page"] == "detail" or (
             st.stop()
 
         row_meta = match.iloc[0]
-        code, name, market = row_meta["Code"], row_meta["Name"], row_meta["Market"]
+        code, name, market = str(row_meta["Code"]), str(row_meta["Name"]), str(row_meta["Market"])
         marcap = int(row_meta["Marcap"]) // 100000000 if ("Marcap" in match.columns and pd.notna(row_meta["Marcap"])) else 0
         sector_meta = str(row_meta.get("Sector", "") or row_meta.get("Dept", "") or "").strip()
 
@@ -3554,12 +3735,15 @@ if st.session_state["current_page"] == "detail" or (
         with tab3:
             st.subheader(f"📊 {name} ({code}) 기본적 분석 & 재무상태")
 
-            profile = fetch_dart_company_profile(code)
-            sector_txt = sector_meta or (f"업종코드 {profile.get('induty_code')}" if profile.get("induty_code") else market)
-            ceo_txt = profile.get("ceo_nm") or "-"
+            profile = fetch_dart_company_profile(code, name)
+            naver_info = fetch_naver_company_summary(code)
+            sector_txt = sector_meta or naver_info.get("sector") or (f"업종코드 {profile.get('induty_code')}" if profile.get("induty_code") else market)
+            ceo_txt = profile.get("ceo_nm") or naver_info.get("ceo_nm") or "-"
             est_dt = profile.get("est_dt") or ""
-            est_txt = f"{est_dt[:4]}-{est_dt[4:6]}-{est_dt[6:8]}" if len(est_dt) == 8 else "-"
-            home_url = profile.get("hm_url") or ""
+            est_txt = f"{est_dt[:4]}-{est_dt[4:6]}-{est_dt[6:8]}" if len(est_dt) == 8 else (naver_info.get("est_dt") or "-")
+            acc_mt = profile.get("acc_mt") or naver_info.get("acc_mt") or "-"
+            adres_txt = profile.get("adres") or naver_info.get("adres") or ""
+            home_url = profile.get("hm_url") or naver_info.get("hm_url") or ""
             if home_url and not home_url.startswith("http"):
                 home_url = f"https://{home_url}"
 
@@ -3567,21 +3751,24 @@ if st.session_state["current_page"] == "detail" or (
             c_info1, c_info2, c_info3 = st.columns(3)
             c_info1.metric("사업분야 / 시장", f"{sector_txt} · {market}")
             c_info2.metric("대표이사", ceo_txt)
-            c_info3.metric("설립일 / 결산월", f"{est_txt} / {profile.get('acc_mt') or '-'}월")
-            if profile.get("adres"):
-                st.caption(f"📍 본사 주소: {profile['adres']}")
+            c_info3.metric("설립일 / 결산월", f"{est_txt} / {acc_mt}월")
+            if adres_txt:
+                st.caption(f"📍 본사 주소: {adres_txt}")
             if home_url:
                 st.caption(f"🌐 홈페이지: [{home_url}]({home_url})")
-            st.caption(
-                f"📝 **영위사업 요약:** {name}({code})은 {sector_txt} 영역에 속한 기업으로, "
-                f"하단 DART 사업보고서 재무제표와 공시 원문에서 세부 제품군 및 매출 구성을 확인할 수 있습니다."
-            )
+            if naver_info.get("business_summary"):
+                st.caption(f"📝 **영위사업 요약:** {naver_info['business_summary']}")
+            else:
+                st.caption(
+                    f"📝 **영위사업 요약:** {name}({code})은 {sector_txt} 영역에 속한 기업으로, "
+                    f"하단 DART 보고서 및 공시 원문에서 세부 사업 내용을 확인할 수 있습니다."
+                )
 
             p_info_tab = fetch_kis_price_info(code) if (KIS_APP_KEY and KIS_APP_SECRET) else {}
-            per = float(p_info_tab.get("per", 0) or 0)
-            pbr = float(p_info_tab.get("pbr", 0) or 0)
-            eps = float(p_info_tab.get("eps", 0) or 0)
-            bps = float(p_info_tab.get("bps", 0) or 0)
+            per = float(p_info_tab.get("per", 0) or 0) or float(naver_info.get("per") or 0)
+            pbr = float(p_info_tab.get("pbr", 0) or 0) or float(naver_info.get("pbr") or 0)
+            eps = float(p_info_tab.get("eps", 0) or 0) or float(naver_info.get("eps") or 0)
+            bps = float(p_info_tab.get("bps", 0) or 0) or float(naver_info.get("bps") or 0)
 
             fc1, fc2, fc3, fc4 = st.columns(4)
             fc1.metric("PER (주가수익비율)", f"{per:.2f}배" if per > 0 else "-", help="주가를 1주당 순이익(EPS)으로 나눈 값.")
@@ -3607,11 +3794,12 @@ if st.session_state["current_page"] == "detail" or (
                 * **부채비율:** 자기자본 대비 빚의 비율입니다.
                 """)
 
-            st.markdown("#### 🧾 최근 5개년 재무제표 요약 (DART 사업보고서)")
+            st.markdown("#### 🧾 재무제표 요약 (DART 보고서)")
             if dart:
-                with st.spinner("최근 5개년 재무제표를 불러오는 중..."):
-                    fs_hist = fetch_dart_financial_history(code, years=5)
+                with st.spinner("재무제표를 불러오는 중..."):
+                    fs_hist, fs_source = fetch_dart_financial_history(code, years=5)
                 if not fs_hist.empty:
+                    st.caption(f"출처: DART {fs_source}")
                     st.dataframe(
                         fs_hist,
                         use_container_width=True,
@@ -3626,22 +3814,26 @@ if st.session_state["current_page"] == "detail" or (
                         },
                     )
                 else:
-                    st.info("DART에 등록된 최근 5개년 사업보고서 재무데이터를 불러오지 못했습니다.")
+                    st.info("신규 상장사 등으로 DART에 집계된 사업/분기 재무제표가 아직 없습니다.")
             else:
                 st.warning("DART API 연결이 지연되었거나 키(`DART_API_KEY`)가 Secrets에 설정되어 있지 않습니다.")
 
             st.markdown("#### 📄 최근 DART 공시 (60일)")
-            if dart:
-                try:
-                    df_dart = dart.list(code, start=(datetime.now() - timedelta(days=60)).strftime("%Y-%m-%d"))
-                    if df_dart is not None and not df_dart.empty:
-                        disp_df = df_dart[["rcept_dt", "report_nm", "flr_nm", "rcept_no"]].head(15).copy()
-                        disp_df["원문 링크"] = disp_df["rcept_no"].apply(lambda x: f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={x}")
-                        st.dataframe(disp_df[["rcept_dt", "report_nm", "flr_nm", "원문 링크"]], column_config={"rcept_dt": "접수일", "report_nm": "공시명", "flr_nm": "제출인", "원문 링크": st.column_config.LinkColumn("공시 원문", display_text="내용 보기")}, use_container_width=True, hide_index=True)
-                    else:
-                        st.info("최근 60일 내 주요 DART 공시가 없습니다.")
-                except Exception as e:
-                    st.warning(f"DART 공시 조회 오류: {e}")
+            if dart or DART_KEY:
+                df_dart, dart_err = fetch_dart_disclosures_smart(code, name, days=60)
+                if df_dart is not None and not df_dart.empty:
+                    disp_df = df_dart[["rcept_dt", "report_nm", "flr_nm", "rcept_no"]].head(15).copy()
+                    disp_df["원문 링크"] = disp_df["rcept_no"].apply(lambda x: f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={x}")
+                    st.dataframe(
+                        disp_df[["rcept_dt", "report_nm", "flr_nm", "원문 링크"]],
+                        column_config={"rcept_dt": "접수일", "report_nm": "공시명", "flr_nm": "제출인", "원문 링크": st.column_config.LinkColumn("공시 원문", display_text="내용 보기")},
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                elif dart_err:
+                    st.caption(f"※ 신규 상장 코드({code}) 직접 조회 기준 공시 없음/지연: {dart_err}")
+                else:
+                    st.info("최근 60일 내 주요 DART 공시가 없습니다.")
 
         with tab4:
             st.subheader("최신 뉴스 및 투자 심리 간이 진단")
