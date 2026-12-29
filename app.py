@@ -25,7 +25,7 @@ except ImportError:
 
 # 1. 페이지 기본 설정 (모바일을 위해 사이드바 기본 접힘)
 st.set_page_config(
-    page_title="한국 주식 통합 분석기 (모바일 MTS + Supabase 영구저장)",
+    page_title="택스분석기 (모바일 MTS + Supabase 영구저장)",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="collapsed",
