@@ -530,37 +530,83 @@ def apply_live_price_to_df(df: pd.DataFrame, code: str) -> tuple[pd.DataFrame, s
     return d, live["time"]
 
 
-def hide_fixed_stock_bar():
-    components.html(
-        """
-        <script>
-        (function() {
-            const doc = window.parent ? window.parent.document : document;
-            const bar = doc.getElementById("mts-fixed-stock-bar");
-            if (bar) bar.style.display = "none";
-        })();
-        </script>
-        """,
-        height=0,
-    )
+def render_top_price_strip(target, df_krx):
+    if not target:
+        return
+    t_str = str(target).strip()
+    t_lower = t_str.lower()
+    if t_str.isdigit():
+        match = df_krx[df_krx["Code"].astype(str) == t_str]
+    else:
+        match = df_krx[df_krx["Name"].astype(str).str.lower() == t_lower]
+        if match.empty:
+            match = df_krx[df_krx["Name"].astype(str).str.lower().str.contains(t_lower, na=False, regex=False)]
+    if match.empty:
+        return
+
+    row = match.iloc[0]
+    code = str(row["Code"])
+    name = str(row["Name"])
+
+    mgr = get_kis_manager()
+    live = mgr["live_data"].get(code)
+    now_ts = time.time()
+
+    if live and (now_ts - live.get("ts", 0) < 5):
+        price, diff, rate, tag = live["price"], live["diff"], live["rate"], f"실시간 {live['time']}"
+    else:
+        p_info = fetch_kis_price_info(code) if (KIS_APP_KEY and KIS_APP_SECRET) else {}
+        if p_info and p_info.get("stck_prpr"):
+            price = int(p_info["stck_prpr"])
+            diff = int(p_info.get("prdy_vrss", 0))
+            rate = float(p_info.get("prdy_ctrt", 0.0))
+            tag = "KIS REST"
+        else:
+            try:
+                start_d = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d")
+                hist = fdr.DataReader(code, start_d)
+                if hist is not None and len(hist) >= 2:
+                    price = int(hist["Close"].iloc[-1])
+                    prev_p = int(hist["Close"].iloc[-2])
+                    diff = price - prev_p
+                    rate = (diff / prev_p * 100) if prev_p > 0 else 0.0
+                elif hist is not None and len(hist) == 1:
+                    price, diff, rate = int(hist["Close"].iloc[-1]), 0, 0.0
+                else:
+                    return
+            except Exception:
+                return
+            tag = "종가"
+
+    color = "#e53935" if diff > 0 else ("#1e88e5" if diff < 0 else "#475569")
+    sign = "▲" if diff > 0 else ("▼" if diff < 0 else "-")
+
+    bar_c1, bar_c2 = st.columns([0.9, 3.1])
+    with bar_c1:
+        if st.button("🏠 홈", key="top_strip_home_btn", use_container_width=True):
+            st.session_state["current_page"] = "home"
+            st.rerun()
+    with bar_c2:
+        st.markdown(
+            f"""
+            <div style="display:flex;align-items:center;gap:8px;padding:6px 10px;
+                        background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;flex-wrap:wrap;min-height:38px;">
+                <span style="font-weight:800;color:#0f172a;">{name}</span>
+                <span style="font-size:12px;color:#64748b;">{code} · {tag}</span>
+                <span style="margin-left:auto;font-weight:800;color:{color};">{price:,}원</span>
+                <span style="font-size:13px;font-weight:700;color:{color};">{sign} {abs(diff):,} ({rate:+.2f}%)</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
 
-# 화이트 모드 + 모바일 반응형 CSS + 종목 헤더 상단 고정
+# 화이트 모드 + 모바일 반응형 CSS
 st.markdown(
     """
 <style>
-    .stApp, section.main, [data-testid="stAppViewContainer"], [data-testid="stVerticalBlock"] {
-        overflow: visible !important;
-    }
     .stApp { background-color: #ffffff; color: #1a1f27; }
     [data-testid="stSidebar"] { background-color: #f7f9fc; }
-    .mts-sticky-stock-header {
-        position: sticky;
-        top: 46px;
-        z-index: 990;
-        background-color: #ffffff;
-        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
-    }
     div[data-testid="stMetric"] {
         background-color: #f8fafc;
         border: 1px solid #e5e9f0;
@@ -596,7 +642,6 @@ st.markdown(
             padding-left: 0.5rem !important;
             padding-right: 0.5rem !important;
         }
-        .mts-sticky-stock-header { top: 42px; }
         h1 { font-size: 1.3rem !important; }
         div[data-testid="stMetric"] { padding: 6px 8px !important; }
         div[data-testid="stMetricLabel"] p { font-size: 11px !important; }
@@ -2572,7 +2617,7 @@ def render_live_header(code, name, market, marcap, fallback_close, fallback_diff
 
     st.markdown(
         f"""
-        <div class="mts-sticky-stock-header" style="display:flex; align-items:baseline; gap:10px; padding:6px 4px 8px 4px; border-bottom:2px solid #e8edf2; margin-bottom:10px; flex-wrap:wrap;">
+        <div style="display:flex; align-items:baseline; gap:10px; padding:6px 4px 8px 4px; border-bottom:2px solid #e8edf2; margin-bottom:10px; flex-wrap:wrap;">
             <span style="font-size:24px; font-weight:800; color:#111827;">{name}</span>
             <span style="font-size:13px; color:#6b7280;">{code} · {market} · 시총 {marcap:,}억</span>
             <span style='font-size:12px; background:{badge_bg}; color:{badge_fg}; padding:2px 8px; border-radius:999px; font-weight:700;'>● {status_txt}</span>
@@ -2581,64 +2626,6 @@ def render_live_header(code, name, market, marcap, fallback_close, fallback_diff
         </div>
         """,
         unsafe_allow_html=True,
-    )
-
-    payload = json.dumps({
-        "code": str(code),
-        "name": str(name),
-        "price": f"{price:,}원",
-        "chg": f"{chg_sign} {abs(diff):,} ({rate:+.2f}%)",
-        "color": chg_color,
-        "badge": status_txt,
-        "badgeBg": badge_bg,
-        "badgeFg": badge_fg,
-    }, ensure_ascii=False)
-
-    components.html(
-        f"""
-        <script>
-        (function() {{
-            const data = {payload};
-            const doc = window.parent ? window.parent.document : document;
-            const id = "mts-fixed-stock-bar";
-            let bar = doc.getElementById(id);
-            if (!bar) {{
-                bar = doc.createElement("div");
-                bar.id = id;
-                bar.style.cssText = [
-                    "position:fixed", "top:46px", "left:0", "right:0", "z-index:99990",
-                    "display:none", "align-items:center", "gap:8px", "padding:7px 12px",
-                    "background:rgba(255,255,255,0.97)", "backdrop-filter:blur(6px)",
-                    "border-bottom:1px solid #cbd5e1", "box-shadow:0 3px 10px rgba(15,23,42,0.10)",
-                    "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif", "font-size:13px"
-                ].join(";");
-                doc.body.appendChild(bar);
-            }}
-            bar.dataset.code = data.code;
-            bar.innerHTML =
-                '<span style="font-weight:800;font-size:15px;color:#111827;">' + data.name + '</span>' +
-                '<span style="font-size:11px;color:#64748b;">' + data.code + '</span>' +
-                '<span style="font-size:10px;padding:1px 6px;border-radius:999px;font-weight:700;background:' + data.badgeBg + ';color:' + data.badgeFg + ';">' + data.badge + '</span>' +
-                '<span style="margin-left:auto;font-weight:800;font-size:15px;color:' + data.color + ';">' + data.price + '</span>' +
-                '<span style="font-weight:700;font-size:11px;color:' + data.color + ';">' + data.chg + '</span>';
-
-            function syncVisibility() {{
-                const target = doc.querySelector(".mts-sticky-stock-header");
-                if (!target) {{ bar.style.display = "none"; return; }}
-                const rect = target.getBoundingClientRect();
-                bar.style.display = (rect.bottom < 56 && rect.height > 0) ? "flex" : "none";
-            }}
-
-            if (!window.parent.__mtsFixedScrollBound) {{
-                window.parent.__mtsFixedScrollBound = true;
-                window.parent.addEventListener("scroll", syncVisibility, {{ passive: true }});
-                doc.addEventListener("scroll", syncVisibility, true);
-            }}
-            setTimeout(syncVisibility, 50);
-        }})();
-        </script>
-        """,
-        height=0,
     )
 
 
@@ -2674,6 +2661,10 @@ with nav3:
 df_krx = get_krx_list()
 index_start = (datetime.now() - timedelta(days=365 * 3)).strftime("%Y-%m-%d")
 market_indices = get_market_index_data(index_start)
+
+# 스캐너 결과/종목 상세 화면 상단 현재가 요약 줄 + 홈 버튼
+if st.session_state["current_page"] in ("detail", "scanner"):
+    render_top_price_strip(st.session_state["selected_target"], df_krx)
 
 with st.sidebar:
     st.header("👤 내 계정 (Supabase 영구 저장)")
@@ -3223,7 +3214,6 @@ if run_unified_btn:
 
 # ==================== [1] 홈 화면 ====================
 if st.session_state["current_page"] == "home":
-    hide_fixed_stock_bar()
     st.markdown("### ⭐ 내 즐겨찾기")
     fav_list = saved_s.get("favorites", [])
     if fav_list:
@@ -3291,7 +3281,6 @@ if st.session_state["current_page"] == "home":
 # ==================== [2] 스캐너 결과 화면 (표 유지 + 하단 상세 표시) ====================
 elif st.session_state["current_page"] == "scanner":
     if st.session_state["unified_results"] is None:
-        hide_fixed_stock_bar()
         st.info("왼쪽 사이드바(≫)에서 스캐너 전략을 선택하고 검색 버튼을 눌러주세요.")
     else:
         u_df = st.session_state["unified_results"]
@@ -3314,7 +3303,6 @@ elif st.session_state["current_page"] == "scanner":
                     st.rerun()
             st.divider()
         else:
-            hide_fixed_stock_bar()
             st.info(f"[{u_label}] 조건에 맞는 종목이 없습니다. 왼쪽 사이드바에서 조건을 완화해 보세요.")
 
 # ==================== [3] 개별 종목 상세 화면 (단독 + 스캐너 하단 공용) ====================
