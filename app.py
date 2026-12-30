@@ -5,7 +5,6 @@ import json
 import os
 import threading
 import time
-from urllib.parse import quote
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 import FinanceDataReader as fdr
@@ -673,111 +672,6 @@ def is_market_bullish(market_name: str, index_dict: dict, ref_date=None) -> bool
         return True
 
 
-def evaluate_entry_timing(df: pd.DataFrame, vp_lookback: int = 120, use_atr: bool = True, sensitivity: str = "보통") -> dict | None:
-    if df is None or len(df) < 65:
-        return None
-    cfg = {
-        "느슨함": {"max_chg": 18.0, "max_disp": 120.0, "stoch_hi": 90.0, "rsi_hi": 80.0, "wick_max": 0.65, "pb_trig": 1, "near_pct": 0.045, "stoch_pb": 60, "rsi_pb_lo": 35, "rsi_pb_hi": 70, "poc_vol": 1.1, "poc_both": False, "dd_lim": -6.0, "reb_vol": 0.8, "need_stop_fall": False},
-        "보통": {"max_chg": 15.0, "max_disp": 115.0, "stoch_hi": 85.0, "rsi_hi": 75.0, "wick_max": 0.55, "pb_trig": 1, "near_pct": 0.035, "stoch_pb": 50, "rsi_pb_lo": 38, "rsi_pb_hi": 65, "poc_vol": 1.3, "poc_both": False, "dd_lim": -8.0, "reb_vol": 1.0, "need_stop_fall": False},
-        "엄격": {"max_chg": 12.0, "max_disp": 110.0, "stoch_hi": 80.0, "rsi_hi": 70.0, "wick_max": 0.40, "pb_trig": 2, "near_pct": 0.030, "stoch_pb": 45, "rsi_pb_lo": 40, "rsi_pb_hi": 62, "poc_vol": 1.8, "poc_both": True, "dd_lim": -12.0, "reb_vol": 1.2, "need_stop_fall": True},
-    }.get(sensitivity) or {
-        "max_chg": 15.0, "max_disp": 115.0, "stoch_hi": 85.0, "rsi_hi": 75.0, "wick_max": 0.55, "pb_trig": 1, "near_pct": 0.035, "stoch_pb": 50, "rsi_pb_lo": 38, "rsi_pb_hi": 65, "poc_vol": 1.3, "poc_both": False, "dd_lim": -8.0, "reb_vol": 1.0, "need_stop_fall": False
-    }
-
-    curr, prev = df.iloc[-1], df.iloc[-2]
-    close, prev_close = float(curr["Close"]), float(prev["Close"])
-    open_p, high_p, low_p = float(curr["Open"]), float(curr["High"]), float(curr["Low"])
-    chg_today = ((close - prev_close) / prev_close) * 100 if prev_close > 0 else 0.0
-
-    is_bull = close > open_p
-    candle_range = max(1e-9, high_p - low_p)
-    upper_wick_ratio = (high_p - max(open_p, close)) / candle_range
-    body = abs(close - open_p)
-    upper_wick = high_p - max(open_p, close)
-
-    ma5 = float(curr["MA5"]) if pd.notna(curr["MA5"]) else close
-    ma10 = float(curr["MA10"]) if pd.notna(curr["MA10"]) else close
-    ma20 = float(curr["MA20"]) if pd.notna(curr["MA20"]) else close
-    ma20_prev = float(df["MA20"].iloc[-5]) if len(df) >= 25 and pd.notna(df["MA20"].iloc[-5]) else ma20
-    ma60 = float(curr["MA60"]) if pd.notna(curr["MA60"]) else close
-    ma60_prev = float(df["MA60"].iloc[-6]) if len(df) >= 66 and pd.notna(df["MA60"].iloc[-6]) else ma60
-    disparity_20 = (close / ma20) * 100 if ma20 > 0 else 100.0
-    atr = float(curr["ATR"]) if ("ATR" in df.columns and pd.notna(curr["ATR"])) else (close * 0.025)
-
-    rsi = float(curr["RSI"]) if pd.notna(curr["RSI"]) else 50.0
-    prev_rsi = float(prev["RSI"]) if pd.notna(prev["RSI"]) else rsi
-    stoch_k = float(curr["Stoch_K"]) if pd.notna(curr["Stoch_K"]) else 50.0
-    stoch_d = float(curr["Stoch_D"]) if pd.notna(curr["Stoch_D"]) else 50.0
-    prev_stoch_k = float(prev["Stoch_K"]) if pd.notna(prev["Stoch_K"]) else 50.0
-    prev_stoch_d = float(prev["Stoch_D"]) if pd.notna(prev["Stoch_D"]) else 50.0
-
-    if chg_today >= cfg["max_chg"] or disparity_20 >= cfg["max_disp"] or (stoch_k >= cfg["stoch_hi"] and rsi >= cfg["rsi_hi"]):
-        return None
-
-    vol_ma20 = float(df["Volume"].iloc[-21:-1].mean()) if len(df) >= 21 else float(df["Volume"].mean())
-    vol_ratio = (float(curr["Volume"]) / vol_ma20) if vol_ma20 > 0 else 1.0
-    vp = calc_volume_profile(df.tail(min(vp_lookback, len(df))), bins=20)
-    poc_price = vp["poc_price"] if vp else ma20
-    poc_high = vp["poc_high"] if vp else ma20
-
-    found_tags, reasons = [], []
-    stop_loss = round_to_krx_tick(close - atr * 2.0) if use_atr else round_to_krx_tick(float(df["Low"].iloc[-5:].min()) * 0.98)
-    target_price = round_to_krx_tick(close * 1.06)
-
-    is_uptrend = (close > ma20) and (close > ma60) and (ma20 >= ma20_prev) and (ma60 >= ma60_prev * 0.995)
-    hma_turn_up = bool((not prev["HMA_Up"]) and curr["HMA_Up"]) if pd.notna(prev["HMA_Up"]) and pd.notna(curr["HMA_Up"]) else False
-    near_support = abs(close - ma5) / ma5 <= cfg["near_pct"] or abs(close - ma10) / ma10 <= cfg["near_pct"] or abs(close - poc_price) / poc_price <= cfg["near_pct"]
-    stoch_gold_low = (stoch_k <= cfg["stoch_pb"]) and (prev_stoch_k <= prev_stoch_d) and (stoch_k > stoch_d)
-    rsi_turn = (cfg["rsi_pb_lo"] <= rsi <= cfg["rsi_pb_hi"]) and (rsi > prev_rsi)
-    pullback_triggers = [t for t, ok in [("HMA상승전환", hma_turn_up), ("스토캐골든", stoch_gold_low), ("RSI반등", rsi_turn)] if ok]
-
-    if is_uptrend and near_support and is_bull and (upper_wick_ratio <= cfg["wick_max"]) and (len(pullback_triggers) >= cfg["pb_trig"]):
-        found_tags.append("눌림목")
-        reasons.append("정배열 지지(" + "+".join(pullback_triggers) + ")")
-        stop_loss = round_to_krx_tick(close - atr * 2.0) if use_atr else round_to_krx_tick(min(ma20, float(df["Low"].iloc[-5:].min())) * 0.98)
-        target_price = round_to_krx_tick(max(close * 1.06, close + atr * 2.5)) if use_atr else round_to_krx_tick(max(float(df["High"].iloc[-60:].max()), close * 1.09))
-
-    poc_break = (prev_close <= poc_high) and (close > poc_high) and is_bull and (upper_wick <= body)
-    macd_good = pd.notna(curr["MACD"]) and pd.notna(prev["MACD"]) and ((prev["MACD"] <= prev["MACD_Signal"] and curr["MACD"] > curr["MACD_Signal"]) or (prev["MACD_Hist"] <= 0 and curr["MACD_Hist"] > 0))
-    adx_good = pd.notna(curr["ADX"]) and curr["ADX"] >= 18 and curr["Plus_DI"] > curr["Minus_DI"]
-    poc_ind_ok = (macd_good and adx_good) if cfg["poc_both"] else (macd_good or adx_good)
-    if poc_break and (vol_ratio >= cfg["poc_vol"]) and poc_ind_ok:
-        found_tags.append("POC돌파")
-        reasons.append(f"POC({int(round(poc_price)):,}원) 거래량 {vol_ratio:.1f}배 돌파")
-        stop_loss = round_to_krx_tick(min(poc_price * 0.98, close - atr * 1.8)) if use_atr else round_to_krx_tick(poc_price * 0.97)
-        target_price = round_to_krx_tick(max(close * 1.07, close + atr * 2.8)) if use_atr else round_to_krx_tick(close * 1.12)
-
-    dd_20 = float(curr["Drawdown_20"]) if pd.notna(curr["Drawdown_20"]) else 0.0
-    bb_rebound = pd.notna(curr["BB_Lower"]) and pd.notna(prev["BB_Lower"]) and prev_close <= float(prev["BB_Lower"]) and close > float(curr["BB_Lower"])
-    rsi_oversold_turn = (rsi <= 35) and (rsi > prev_rsi)
-    stoch_oversold_gold = (stoch_k <= 28) and (prev_stoch_k <= prev_stoch_d) and (stoch_k > stoch_d)
-    stop_falling = (close >= float(prev["High"])) or (prev_close < ma5 and close >= ma5)
-    rebound_triggers = [t for t, ok in [("BB하단복귀", bb_rebound), ("RSI과매도반등", rsi_oversold_turn), ("스토캐바닥골든", stoch_oversold_gold)] if ok]
-    if (dd_20 <= cfg["dd_lim"]) and is_bull and (vol_ratio >= cfg["reb_vol"]) and (stop_falling if cfg["need_stop_fall"] else True) and rebound_triggers:
-        found_tags.append("낙폭반등")
-        reasons.append(f"20일낙폭 {dd_20:.1f}%(" + "+".join(rebound_triggers) + ")")
-        stop_loss = round_to_krx_tick(close - atr * 1.8) if use_atr else round_to_krx_tick(float(df["Low"].iloc[-3:].min()) * 0.98)
-        target_price = round_to_krx_tick(max(close * 1.055, min(ma20, close + atr * 2.5))) if use_atr else round_to_krx_tick(max(ma20, close * 1.07))
-
-    if not found_tags:
-        return None
-
-    risk = max(1.0, close - stop_loss)
-    reward = max(0.0, target_price - close)
-    return {
-        "tags": ", ".join(found_tags),
-        "tag_list": found_tags,
-        "tag_count": len(found_tags),
-        "stop_loss": stop_loss,
-        "risk_pct": round((risk / close) * 100, 1),
-        "target_price": target_price,
-        "rr_ratio": round(reward / risk, 2),
-        "disparity_20": round(disparity_20, 1),
-        "vol_ratio": round(vol_ratio, 2),
-        "reasons": " / ".join(reasons),
-    }
-
-
 def evaluate_chart_shape(df: pd.DataFrame) -> dict | None:
     if df is None or len(df) < 40:
         return None
@@ -804,57 +698,6 @@ def evaluate_chart_shape(df: pd.DataFrame) -> dict | None:
     target_price = round_to_krx_tick(max(float(high_p.iloc[-20:].max()), curr_c * 1.07))
     risk = max(1.0, curr_c - stop_loss)
     return {"shapes": ", ".join(shapes), "stop_loss": stop_loss, "target_price": target_price, "rr_ratio": round(max(0.0, target_price - curr_c) / risk, 2)}
-
-
-def evaluate_base_candle_pullback(df: pd.DataFrame, sensitivity: str = "보통") -> dict | None:
-    if df is None or len(df) < 30:
-        return None
-    cfg = {"느슨함": {"min_chg": 8.0, "vol_mult": 1.8, "dry_ratio": 0.45, "lookback": 8}, "보통": {"min_chg": 10.0, "vol_mult": 2.0, "dry_ratio": 0.35, "lookback": 7}, "엄격": {"min_chg": 13.0, "vol_mult": 2.5, "dry_ratio": 0.28, "lookback": 5}}.get(sensitivity, {"min_chg": 10.0, "vol_mult": 2.0, "dry_ratio": 0.35, "lookback": 7})
-    curr = df.iloc[-1]
-    close, open_p, curr_vol = float(curr["Close"]), float(curr["Open"]), float(curr["Volume"])
-    ma5 = float(curr["MA5"]) if pd.notna(curr["MA5"]) else close
-    ma10 = float(curr["MA10"]) if pd.notna(curr["MA10"]) else close
-    max_lookback = min(cfg["lookback"], len(df) - 22)
-    if max_lookback < 1:
-        return None
-
-    base_idx, best_vol = None, -1.0
-    for k in range(2, max_lookback + 2):
-        cand = df.iloc[-k]
-        prev_c, c_open, c_close, c_vol = float(df["Close"].iloc[-k - 1]), float(cand["Open"]), float(cand["Close"]), float(cand["Volume"])
-        if prev_c <= 0 or c_close <= c_open:
-            continue
-        vol_ma20 = float(df["Volume"].iloc[-k - 20 : -k].mean())
-        if vol_ma20 > 0 and ((c_close - prev_c) / prev_c * 100.0) >= cfg["min_chg"] and (c_vol / vol_ma20) >= cfg["vol_mult"] and c_vol > best_vol:
-            best_vol, base_idx = c_vol, -k
-    if base_idx is None:
-        return None
-
-    base = df.iloc[base_idx]
-    base_open, base_high, base_vol = float(base["Open"]), float(base["High"]), float(base["Volume"])
-    base_mid = (base_open + base_high) / 2.0
-    base_upper_third = base_high - (base_high - base_open) * 0.33
-    if close < base_open:
-        return None
-    vol_dry_ratio = (curr_vol / base_vol) if base_vol > 0 else 1.0
-    if vol_dry_ratio > cfg["dry_ratio"] or ((close - open_p) / open_p * 100 if open_p > 0 else 0.0) <= -3.5:
-        return None
-    if (base_open * 1.01 <= close <= base_mid * 1.02) or (abs(close - ma10) / ma10 <= 0.025):
-        zone = "2차(중심값/10일선)"
-    elif (close >= base_mid and close <= base_upper_third * 1.02) or (abs(close - ma5) / ma5 <= 0.025):
-        zone = "1차(상단/5일선)"
-    else:
-        return None
-
-    stop_loss = round_to_krx_tick(base_open * 0.99)
-    target_price = round_to_krx_tick(max(base_high, close * 1.06))
-    risk = max(1.0, close - stop_loss)
-    return {
-        "tag": "기준봉눌림", "zone": zone, "base_date": df.index[base_idx].strftime("%m/%d"), "days_since": abs(base_idx) - 1,
-        "vol_dry_pct": round(vol_dry_ratio * 100, 1), "stop_loss": stop_loss, "risk_pct": round((risk / close) * 100, 1),
-        "target_price": target_price, "rr_ratio": round(max(0.0, target_price - close) / risk, 2),
-        "reasons": f"기준봉({df.index[base_idx].strftime('%m/%d')}, +{abs(base_idx)-1}일) {zone} 지지 · 거래량 {vol_dry_ratio*100:.0f}%",
-    }
 
 
 def resample_ohlcv(df, timeframe):
@@ -935,28 +778,6 @@ def add_technical_indicators(df, params):
     return df
 
 
-def analyze_past_rebound_patterns(df, forward_days=5, target_pct=2.0):
-    d = df.copy()
-    cond_rsi = (d["RSI"] <= 35) & (d["RSI"] > d["RSI"].shift(1))
-    cond_stoch = (d["Stoch_K"] <= 35) & (d["Stoch_K"].shift(1) <= d["Stoch_D"].shift(1)) & (d["Stoch_K"] > d["Stoch_D"])
-    cond_ma5 = (d["Drawdown_20"] <= -8.0) & (d["Close"].shift(1) < d["MA5"].shift(1)) & (d["Close"] >= d["MA5"]) & d["Is_Bullish"]
-    d["Past_Signal"] = (cond_rsi | cond_stoch | cond_ma5).fillna(False)
-    signal_indices, last_i = [], -forward_days - 1
-    for i, flag in enumerate(d["Past_Signal"].to_numpy()):
-        if flag and (i - last_i >= forward_days):
-            signal_indices.append(i)
-            last_i = i
-    returns, success_cnt = [], 0
-    for i in signal_indices:
-        if i + forward_days < len(d):
-            ret = ((float(d["Close"].iloc[i + forward_days]) - float(d["Close"].iloc[i])) / float(d["Close"].iloc[i])) * 100
-            returns.append(ret)
-            if ret >= target_pct:
-                success_cnt += 1
-    total_cnt = len(returns)
-    return d, {"total_cnt": total_cnt, "success_cnt": success_cnt, "win_rate": round((success_cnt / total_cnt * 100) if total_cnt > 0 else 0.0, 1), "avg_ret": round(float(np.mean(returns)) if total_cnt > 0 else 0.0, 2), "forward_days": forward_days}
-
-
 def evaluate_rebound_signals(df):
     if len(df) < 2:
         curr = df.iloc[-1] if len(df) == 1 else pd.Series(dtype=float)
@@ -991,41 +812,54 @@ def evaluate_rebound_signals(df):
     return signals, {k: curr[k] for k in ["MACD", "MACD_Signal", "ADX", "Plus_DI", "Minus_DI", "Stoch_K", "Stoch_D", "RSI", "RSI_Signal", "Drawdown_20", "Low_3", "Vol_Ratio5"]}
 
 
+
 def collect_entry_markers(df: pd.DataFrame, market_name: str = "KOSPI", index_dict: dict = None, use_market_filter: bool = False, vp_lookback: int = 120, cooldown_days: int = 5, sensitivity: str = "보통", include_sell: bool = True, hold_days: int = 5):
+    """남은 두 스캐너(반등초입·차트모양) 기준 진입/매도 마커."""
     markers = []
     if df is None or len(df) < 65:
         return markers
-    color_map = {"기준봉": "#f59e0b", "눌림목": "#16a34a", "POC돌파": "#e53935", "낙폭반등": "#7c3aed"}
-    sell_by_idx, last_idx = {}, -999
-    for i in range(65, len(df)):
+
+    sell_by_idx = {}
+    last_idx = -999
+    start_idx = max(65, len(df) - 250)
+    for i in range(start_idx, len(df)):
         if i - last_idx < cooldown_days:
             continue
-        if use_market_filter and index_dict and not is_market_bullish(market_name, index_dict, ref_date=df.index[i]):
-            continue
+        if use_market_filter and index_dict:
+            if not is_market_bullish(market_name, index_dict, ref_date=df.index[i]):
+                continue
         sub_df = df.iloc[: i + 1]
-        bc_res = evaluate_base_candle_pullback(sub_df, sensitivity=sensitivity)
-        res = evaluate_entry_timing(sub_df, vp_lookback=vp_lookback, use_atr=True, sensitivity=sensitivity)
-        tags, ref_stop, ref_target = [], None, None
-        if bc_res:
-            tags.append("기준봉")
-            ref_stop, ref_target = bc_res["stop_loss"], bc_res["target_price"]
-        if res:
-            tags.extend(res["tag_list"])
-            ref_stop = res["stop_loss"] if ref_stop is None else min(ref_stop, res["stop_loss"])
-            ref_target = res["target_price"] if ref_target is None else max(ref_target, res["target_price"])
+        sigs, _ = evaluate_rebound_signals(sub_df)
+        shape_res = evaluate_chart_shape(sub_df)
+
+        tags = []
+        if len(sigs) >= 2:
+            tags.append("반등초입")
+        if shape_res:
+            tags.append("차트모양")
         if not tags:
             continue
-        label = "+".join(tags) if len(tags) > 1 else ("기준봉눌림" if tags[0] == "기준봉" else tags[0])
-        markers.append({"time": df.index[i].strftime("%Y-%m-%d"), "position": "belowBar", "color": color_map.get(tags[0], "#16a34a"), "shape": "arrowUp", "size": 1, "text": label})
+
+        markers.append({
+            "time": df.index[i].strftime("%Y-%m-%d"),
+            "position": "belowBar",
+            "color": "#16a34a" if tags[0] == "반등초입" else "#f59e0b",
+            "shape": "arrowUp",
+            "size": 1,
+            "text": "+".join(tags),
+        })
         last_idx = i
+
         if include_sell and (i + 1 < len(df)):
+            lv = calc_dynamic_price_levels(sub_df, vp_lookback=vp_lookback)
+            ref_stop, ref_target = lv["stop_loss"], lv["target_price"]
             exit_idx = min(len(df) - 1, i + hold_days)
             exit_lbl, exit_color = f"매도({hold_days}일)", "#2563eb"
             for j in range(i + 1, exit_idx + 1):
-                if ref_stop is not None and float(df["Low"].iloc[j]) <= ref_stop:
+                if float(df["Low"].iloc[j]) <= ref_stop:
                     exit_idx, exit_lbl, exit_color = j, "손절청산", "#475569"
                     break
-                if ref_target is not None and float(df["High"].iloc[j]) >= ref_target:
+                if float(df["High"].iloc[j]) >= ref_target:
                     exit_idx, exit_lbl, exit_color = j, "목표청산", "#0284c7"
                     break
             sell_by_idx[exit_idx] = (exit_lbl, exit_color)
@@ -1038,7 +872,15 @@ def collect_entry_markers(df: pd.DataFrame, market_name: str = "KOSPI", index_di
             if (rsi_exit or stoch_exit) and i not in sell_by_idx:
                 sell_by_idx[i] = ("과열매도", "#2563eb")
         for idx_s, (lbl_s, col_s) in sell_by_idx.items():
-            markers.append({"time": df.index[idx_s].strftime("%Y-%m-%d"), "position": "aboveBar", "color": col_s, "shape": "arrowDown", "size": 1, "text": lbl_s})
+            markers.append({
+                "time": df.index[idx_s].strftime("%Y-%m-%d"),
+                "position": "aboveBar",
+                "color": col_s,
+                "shape": "arrowDown",
+                "size": 1,
+                "text": lbl_s,
+            })
+
     markers.sort(key=lambda x: x["time"])
     return markers
 
@@ -1333,32 +1175,34 @@ def render_live_chart_section(code, ohlcv_df, params, market, index_dict, timefr
     df_live, live_time = apply_live_price_to_df(ohlcv_df, code)
     tf_df = add_technical_indicators(resample_ohlcv(df_live, timeframe), params)
     _, m_live = evaluate_rebound_signals(tf_df)
-    _, bt_stats = analyze_past_rebound_patterns(tf_df, forward_days=5, target_pct=2.0)
     if live_time:
         st.caption(f"🟢 **차트 스냅샷 ({live_time} 체결 기준)** — 스크롤/확대 위치 유지를 위해 차트는 자동 새로고침되지 않습니다.")
     render_mts_lightweight_chart(tf_df, market_name=market, index_dict=index_dict, visible_bars=period_bars, show_opts=show_opts, inv_df=inv_df, sensitivity=sensitivity)
-    hy_txt = "상장 전체" if history_years == 0 else f"{history_years}년"
-    st.caption(f"📌 **현재 보조지표 요약:** RSI({rsi_period}/{rsi_sig}) **{m_live.get('RSI', 0):.1f}** | 스토캐({stoch_k},{stoch_smooth_k},{stoch_d}) %K **{m_live.get('Stoch_K', 0):.1f}** / %D **{m_live.get('Stoch_D', 0):.1f}** | ADX **{m_live.get('ADX', 0):.1f}** | 민감도 **{sensitivity}** | 과거 반등 승률({hy_txt}·5일) **{bt_stats['win_rate']:.1f}%**")
+    st.caption(f"📌 **현재 보조지표 요약:** RSI({rsi_period}/{rsi_sig}) **{m_live.get('RSI', 0):.1f}** | 스토캐({stoch_k},{stoch_smooth_k},{stoch_d}) %K **{m_live.get('Stoch_K', 0):.1f}** / %D **{m_live.get('Stoch_D', 0):.1f}** | ADX **{m_live.get('ADX', 0):.1f}** | 민감도 **{sensitivity}**")
 
 
 @st.fragment(run_every=3)
 def render_live_signal_banner(code, ohlcv_df, params, market, index_dict, sensitivity="보통"):
     df_live, live_time = apply_live_price_to_df(ohlcv_df, code)
     df_ind = add_technical_indicators(df_live, params)
-    bc_live = evaluate_base_candle_pullback(df_ind, sensitivity=sensitivity)
-    et_live = evaluate_entry_timing(df_ind, vp_lookback=120, use_atr=True, sensitivity=sensitivity)
     sigs, _ = evaluate_rebound_signals(df_ind)
+    shape_res = evaluate_chart_shape(df_ind)
+    lv = calc_dynamic_price_levels(df_ind, vp_lookback=120)
     mkt_ok = is_market_bullish(market, index_dict)
     prefix = f"🟢 **[장중 실시간 {live_time} 기준]** " if live_time else "📅 **[종가 확정 기준]** "
     mkt_note = "" if mkt_ok else " *(주의: 현재 지수 20일선 하회 조정장)*"
-    if bc_live:
-        st.success(f"{prefix}🔥 **[기준봉눌림] {bc_live['reasons']}** | 손절 {bc_live['stop_loss']:,}원 (-{bc_live['risk_pct']}%) | 목표 {bc_live['target_price']:,}원 (1:{bc_live['rr_ratio']}){mkt_note}")
-    if et_live:
-        st.success(f"{prefix}🎯 **실전 타점 [{et_live['tags']}]:** {et_live['reasons']} | 손절 {et_live['stop_loss']:,}원 (-{et_live['risk_pct']}%) | 목표 {et_live['target_price']:,}원 (1:{et_live['rr_ratio']}){mkt_note}")
-    elif (not bc_live) and sigs:
-        st.info(f"{prefix}ℹ️ **보조 매수신호 ({len(sigs)}개):** " + " | ".join(sigs) + mkt_note)
-    elif not bc_live:
-        st.info(f"{prefix}현재 기준 실전 타점 미포착 (민감도:{sensitivity}){mkt_note}")
+    plan_txt = f"손절 {lv['stop_loss']:,}원 ({lv['stop_pct']:+.1f}%) | 목표 {lv['target_price']:,}원 ({lv['target_pct']:+.1f}%) | 손익비 1:{lv['rr_ratio']}"
+    if len(sigs) >= 2 or shape_res:
+        parts = []
+        if len(sigs) >= 2:
+            parts.append(f"반등초입 {len(sigs)}개({', '.join(sigs)})")
+        if shape_res:
+            parts.append(f"차트모양({shape_res['shapes']})")
+        st.success(f"{prefix}🎯 **{' + '.join(parts)}** | {plan_txt}{mkt_note}")
+    elif sigs:
+        st.info(f"{prefix}ℹ️ **보조 신호 ({len(sigs)}개):** " + " | ".join(sigs) + f" | {plan_txt}{mkt_note}")
+    else:
+        st.info(f"{prefix}현재 반등초입·차트모양 신호 미포착{mkt_note}")
 
 
 @st.fragment(run_every=3)
@@ -1436,6 +1280,7 @@ with st.sidebar:
     if scan_mode == "반등 초입 스캐너 (지표 기반)":
         reb_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 150, 50, step=10, key="reb_scan_cnt")
         reb_min_match = st.selectbox("최소 일치 지표 수", [1, 2, 3, 4], index=1, format_func=lambda x: f"{x}개 이상 일치", key="reb_min_match")
+        reb_min_amt_eok = st.number_input("최소 거래대금 (억 원)", min_value=0, max_value=5000, value=100, step=50, key="reb_min_amt")
         run_unified_btn = st.button("반등 초입 검색 시작", type="primary", use_container_width=True)
     else:
         sh_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 150, 80, step=10, key="sh_scan_cnt")
@@ -1504,7 +1349,12 @@ if run_unified_btn:
     chg_col = "ChangesRatio" if "ChangesRatio" in df_krx.columns else ("ChagesRatio" if "ChagesRatio" in df_krx.columns else None)
 
     if scan_mode == "반등 초입 스캐너 (지표 기반)":
-        candidates = df_krx.sort_values(by="Amount", ascending=False).head(reb_scan_count) if "Amount" in df_krx.columns else df_krx.head(reb_scan_count)
+        base_df = df_krx[~df_krx["Name"].astype(str).str.contains("스팩|ETN|ETF|리츠", na=False)].copy()
+        if "Amount" in base_df.columns:
+            base_df = base_df[base_df["Amount"] >= reb_min_amt_eok * 1_0000_0000]
+            candidates = base_df.sort_values(by="Amount", ascending=False).head(reb_scan_count)
+        else:
+            candidates = base_df.head(reb_scan_count)
         start_day_scan = (datetime.now() - timedelta(days=180)).strftime("%Y-%m-%d")
         prog = st.progress(0, text="반등 초입 지표 계산 중...")
         for idx, (_, row) in enumerate(candidates.iterrows()):
@@ -1515,6 +1365,7 @@ if run_unified_btn:
                     df_ind = add_technical_indicators(ohlcv_s, params)
                     sigs, m_s = evaluate_rebound_signals(df_ind)
                     if len(sigs) >= reb_min_match:
+                        lv_r = calc_dynamic_price_levels(df_ind, vp_lookback=120)
                         found.append({
                             "종목명": c_name, "코드": c_code, "현재가": int(ohlcv_s["Close"].iloc[-1]),
                             "등락률(%)": round(float(row[chg_col]), 2) if chg_col and chg_col in row else 0.0,
@@ -1522,6 +1373,8 @@ if run_unified_btn:
                             "일치 수": len(sigs), "포착 신호": ", ".join(sigs),
                             "스토캐스틱K": round(float(m_s["Stoch_K"]), 1) if pd.notna(m_s["Stoch_K"]) else None,
                             f"RSI{rsi_period}": round(float(m_s["RSI"]), 1) if pd.notna(m_s["RSI"]) else None,
+                            "손절가": lv_r["stop_loss"], "손절폭(%)": lv_r["stop_pct"],
+                            "1차목표가": lv_r["target_price"], "손익비": lv_r["rr_ratio"],
                         })
             except Exception:
                 pass
@@ -1695,7 +1548,15 @@ if st.session_state["current_page"] == "detail" or (
                 save_user_settings(saved_s, uid)
 
             tf_len = len(resample_ohlcv(ohlcv, timeframe))
-            period_bars = {"1개월": 22, "3개월": 65, "6개월": 125, "1년": 250, "전체": max(1, tf_len)}[period_label] if timeframe == "일" else max(1, tf_len)
+            period_bars = (
+                {"1개월": 22, "3개월": 65, "6개월": 125, "1년": 250, "전체": max(1, tf_len)}[period_label]
+                if timeframe == "일"
+                else (
+                    {"1개월": 5, "3개월": 13, "6개월": 26, "1년": 52, "전체": max(1, tf_len)}[period_label]
+                    if timeframe == "주"
+                    else {"1개월": 3, "3개월": 6, "6개월": 12, "1년": 24, "전체": max(1, tf_len)}[period_label]
+                )
+            )
             inv_df = fetch_kis_investor_df(code)
             render_live_chart_section(code, ohlcv, params, market, market_indices, timeframe, period_bars, show_opts, inv_df, history_years, rsi_period, rsi_sig, stoch_k, stoch_smooth_k, stoch_d, sensitivity=entry_sensitivity)
 
