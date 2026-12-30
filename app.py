@@ -813,6 +813,66 @@ def evaluate_rebound_signals(df):
 
 
 
+# --- 추세추종 관찰 스캐너 (2019~2026 탐색적 검증: 판정기준 미통과, 관찰용) ---
+# 검증 요약: 1,234거래, 승률 36.0%, 평균 +0.048R, PF 1.07, 비용 0.5%에서도 +0.028R,
+# 4개 구간 중 3개 양수, 포트폴리오 +15.5%/MDD -20.6%. 단 PF>=1.15 기준 미달이라
+# 실전 투입 근거가 아니며 페이퍼트레이딩으로 새 데이터 확인이 필요합니다.
+TREND_SELL_RULE = "손절 도달 시 전량 / +2R에서 절반 / 나머지 고점-3ATR 트레일링 또는 20일선 종가 이탈 / 최대 120거래일"
+
+def evaluate_trend_signal(df: pd.DataFrame, market_bullish: bool = True,
+                          account_value: float = 10_000_000, risk_pct: float = 1.0) -> dict | None:
+    """종가 확정 기준 추세추종 신호. 다음 거래일 지정가 진입 계획을 반환."""
+    if df is None or len(df) < 65:
+        return None
+    curr, prev = df.iloc[-1], df.iloc[-2]
+    close = float(curr["Close"])
+    ma20, ma60 = float(curr["MA20"]), float(curr["MA60"])
+    prev_close, prev_ma20, prev_ma60 = float(prev["Close"]), float(prev["MA20"]), float(prev["MA60"])
+    atr = float(curr["ATR"]) if pd.notna(curr["ATR"]) else close * 0.025
+    amt20 = float((df["Close"] * df["Volume"]).tail(20).mean())
+    reasons = []
+    if not market_bullish:
+        return None
+    if not (prev_close <= prev_ma20 and close > ma20):
+        return None
+    reasons.append("20일선 상향돌파")
+    if not ma20 > ma60:
+        return None
+    reasons.append("20일선>60일선")
+    if not ma60 > prev_ma60:
+        return None
+    reasons.append("60일선 상승")
+    if amt20 < 1e10 or close < 1000:
+        return None
+    reasons.append(f"20일 평균 거래대금 {amt20/1e8:,.0f}억원")
+    entry_limit = round_to_krx_tick(close * 1.005)
+    cancel_price = round_to_krx_tick(close * 1.02)
+    stop_loss = round_to_krx_tick(entry_limit - 2.5 * atr)
+    risk_per_share = entry_limit - stop_loss
+    if risk_per_share <= 0:
+        return None
+    risk_frac = risk_per_share / entry_limit
+    if risk_frac > 0.10 or risk_frac < 0.015:
+        return None
+    target_price = round_to_krx_tick(entry_limit + 2.0 * risk_per_share)
+    qty_by_risk = int((account_value * risk_pct / 100.0) // risk_per_share)
+    qty_by_cap = int((account_value * 0.20) // entry_limit)  # 종목당 비중 상한 20%
+    qty = max(0, min(qty_by_risk, qty_by_cap))
+    return {
+        "reasons": ", ".join(reasons),
+        "entry_limit": entry_limit,
+        "cancel_price": cancel_price,
+        "stop_loss": stop_loss,
+        "risk_pct": round(-risk_frac * 100, 1),
+        "target_price": target_price,
+        "rr_ratio": 2.0,
+        "qty": qty,
+        "position_value": qty * entry_limit,
+        "qty_formula": f"수량=min(계좌×{risk_pct:g}%÷(진입가-손절가), 계좌×20%÷진입가)",
+        "sell_rule": TREND_SELL_RULE,
+    }
+
+
 def collect_entry_markers(df: pd.DataFrame, market_name: str = "KOSPI", index_dict: dict = None, use_market_filter: bool = False, vp_lookback: int = 120, cooldown_days: int = 5, sensitivity: str = "보통", include_sell: bool = True, hold_days: int = 5):
     """남은 두 스캐너(반등초입·차트모양) 기준 진입/매도 마커."""
     markers = []
@@ -1187,11 +1247,19 @@ def render_live_signal_banner(code, ohlcv_df, params, market, index_dict, sensit
     df_ind = add_technical_indicators(df_live, params)
     sigs, _ = evaluate_rebound_signals(df_ind)
     shape_res = evaluate_chart_shape(df_ind)
+    trend_res = evaluate_trend_signal(df_ind, market_bullish=is_market_bullish(market, index_dict))
     lv = calc_dynamic_price_levels(df_ind, vp_lookback=120)
     mkt_ok = is_market_bullish(market, index_dict)
     prefix = f"🟢 **[장중 실시간 {live_time} 기준]** " if live_time else "📅 **[종가 확정 기준]** "
     mkt_note = "" if mkt_ok else " *(주의: 현재 지수 20일선 하회 조정장)*"
     plan_txt = f"손절 {lv['stop_loss']:,}원 ({lv['stop_pct']:+.1f}%) | 목표 {lv['target_price']:,}원 ({lv['target_pct']:+.1f}%) | 손익비 1:{lv['rr_ratio']}"
+    if trend_res:
+        st.warning(
+            f"{prefix}🧭 **추세추종 관찰 신호(검증 미통과)** {trend_res['reasons']} | "
+            f"다음날 지정가 상한 {trend_res['entry_limit']:,}원, 시가 {trend_res['cancel_price']:,}원 이상 갭이면 취소 | "
+            f"손절 {trend_res['stop_loss']:,}원 ({trend_res['risk_pct']:+.1f}%) | 목표 {trend_res['target_price']:,}원 (1:{trend_res['rr_ratio']}) | "
+            f"매도: {trend_res['sell_rule']}{mkt_note}"
+        )
     if len(sigs) >= 2 or shape_res:
         parts = []
         if len(sigs) >= 2:
@@ -1272,12 +1340,19 @@ with st.sidebar:
                 st.rerun()
 
     st.divider()
-    st.header("🎯 종목 스캐너 (2종)")
+    st.header("🎯 종목 스캐너 (3종)")
     scan_mode = st.radio(
         "검색 전략 선택",
-        ["반등 초입 스캐너 (지표 기반)", "📐 차트 모양 기반 스캐너"],
+        ["🧭 추세추종 관찰 스캐너 (검증 미통과)", "반등 초입 스캐너 (지표 기반)", "📐 차트 모양 기반 스캐너"],
     )
-    if scan_mode == "반등 초입 스캐너 (지표 기반)":
+    if scan_mode == "🧭 추세추종 관찰 스캐너 (검증 미통과)":
+        st.caption("2019~2026 탐색적 검증에서 PF 기준 미달로 판정 미통과. 관찰·페이퍼트레이딩용입니다.")
+        tr_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 300, 150, step=10, key="tr_scan_cnt")
+        tr_min_amt_eok = st.number_input("최소 거래대금 (억 원)", min_value=0, max_value=5000, value=100, step=50, key="tr_min_amt")
+        tr_account = st.number_input("계좌 금액 (원, 수량 계산용)", min_value=100000, value=10000000, step=1000000, key="tr_account")
+        tr_risk_pct = st.number_input("거래당 리스크 (%)", min_value=0.1, max_value=3.0, value=1.0, step=0.1, key="tr_risk")
+        run_unified_btn = st.button("추세추종 관찰 스캔 시작", type="primary", use_container_width=True)
+    elif scan_mode == "반등 초입 스캐너 (지표 기반)":
         reb_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 150, 50, step=10, key="reb_scan_cnt")
         reb_min_match = st.selectbox("최소 일치 지표 수", [1, 2, 3, 4], index=1, format_func=lambda x: f"{x}개 이상 일치", key="reb_min_match")
         reb_min_amt_eok = st.number_input("최소 거래대금 (억 원)", min_value=0, max_value=5000, value=100, step=50, key="reb_min_amt")
@@ -1343,12 +1418,54 @@ with st.sidebar:
 saved_s, uid = st.session_state["user_settings"], st.session_state["user_id"]
 st.caption(f"🧭 **지수(20일선):** KOSPI {'🟢 상승장' if is_market_bullish('KOSPI', market_indices) else '🔴 조정장'} | KOSDAQ {'🟢 상승장' if is_market_bullish('KOSDAQ', market_indices) else '🔴 조정장'} | 👤 **{st.session_state['user_label']}**")
 
-# --- 스캐너 실행 (2종만 유지) ---
+# --- 스캐너 실행 (3종) ---
 if run_unified_btn:
     found = []
     chg_col = "ChangesRatio" if "ChangesRatio" in df_krx.columns else ("ChagesRatio" if "ChagesRatio" in df_krx.columns else None)
 
-    if scan_mode == "반등 초입 스캐너 (지표 기반)":
+    if scan_mode == "🧭 추세추종 관찰 스캐너 (검증 미통과)":
+        base_df = df_krx[~df_krx["Name"].astype(str).str.contains("스팩|ETN|ETF|리츠", na=False)].copy()
+        if "Amount" in base_df.columns:
+            base_df = base_df[base_df["Amount"] >= tr_min_amt_eok * 1_0000_0000]
+            candidates = base_df.sort_values(by="Amount", ascending=False).head(tr_scan_count)
+        else:
+            candidates = base_df.head(tr_scan_count)
+        start_tr_day = (datetime.now() - timedelta(days=400)).strftime("%Y-%m-%d")
+        prog = st.progress(0, text="추세추종 관찰 스캔 중...")
+        for idx, (_, row) in enumerate(candidates.iterrows()):
+            t_code, t_name = row["Code"], row["Name"]
+            t_mkt = row["Market"] if "Market" in row else "KOSPI"
+            try:
+                t_ohlcv = fdr.DataReader(t_code, start_tr_day)
+                if not t_ohlcv.empty and len(t_ohlcv) >= 65:
+                    df_t = add_technical_indicators(t_ohlcv, params)
+                    tr_res = evaluate_trend_signal(
+                        df_t,
+                        market_bullish=is_market_bullish(t_mkt, market_indices),
+                        account_value=float(tr_account),
+                        risk_pct=float(tr_risk_pct),
+                    )
+                    if tr_res:
+                        found.append({
+                            "종목명": t_name, "코드": t_code, "시장": t_mkt,
+                            "현재가": int(t_ohlcv["Close"].iloc[-1]),
+                            "등락률(%)": round(float(row[chg_col]), 2) if chg_col and pd.notna(row[chg_col]) else 0.0,
+                            "신호 근거": tr_res["reasons"],
+                            "진입 지정가 상한": tr_res["entry_limit"],
+                            "취소 가격(시가 갭)": tr_res["cancel_price"],
+                            "손절가": tr_res["stop_loss"], "손절폭(%)": tr_res["risk_pct"],
+                            "1차목표가(+2R)": tr_res["target_price"], "손익비": tr_res["rr_ratio"],
+                            "권장 수량(주)": tr_res["qty"], "예상 투입금액": tr_res["position_value"],
+                            "수량 계산식": tr_res["qty_formula"],
+                            "매도 규칙": tr_res["sell_rule"],
+                        })
+            except Exception:
+                pass
+            prog.progress((idx + 1) / max(1, len(candidates)), text=f"추세추종 스캔 ({idx+1}/{len(candidates)}): {t_name}")
+        prog.empty()
+        st.session_state["unified_mode_label"] = "🧭 추세추종 관찰 (검증 미통과)"
+        st.session_state["unified_results"] = pd.DataFrame(found).reset_index(drop=True) if found else pd.DataFrame()
+    elif scan_mode == "반등 초입 스캐너 (지표 기반)":
         base_df = df_krx[~df_krx["Name"].astype(str).str.contains("스팩|ETN|ETF|리츠", na=False)].copy()
         if "Amount" in base_df.columns:
             base_df = base_df[base_df["Amount"] >= reb_min_amt_eok * 1_0000_0000]
