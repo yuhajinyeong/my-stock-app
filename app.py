@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+from urllib.parse import quote
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 import FinanceDataReader as fdr
@@ -447,7 +448,7 @@ def _parse_kis_minute_rows(rows) -> pd.DataFrame:
 
 
 def fetch_kis_minute_bars(code: str, target_date: str = None, end_time: str = "153000",
-                          max_calls: int = 8) -> pd.DataFrame:
+                          max_calls: int = 16) -> pd.DataFrame:
     token = get_kis_access_token()
     if not token:
         return pd.DataFrame()
@@ -520,7 +521,7 @@ def fetch_kis_minute_bars(code: str, target_date: str = None, end_time: str = "1
 
 @st.cache_data(ttl=900, show_spinner=False)
 def fetch_kis_minute_bars_cached(code: str, target_date: str, end_time: str,
-                                 max_calls: int = 8) -> pd.DataFrame:
+                                 max_calls: int = 16) -> pd.DataFrame:
     return fetch_kis_minute_bars(code, target_date=target_date, end_time=end_time,
                                  max_calls=max_calls)
 
@@ -1267,6 +1268,7 @@ def evaluate_rebound_signals(df):
     return signals, {k: curr[k] for k in ["MACD", "MACD_Signal", "ADX", "Plus_DI", "Minus_DI", "Stoch_K", "Stoch_D", "RSI", "RSI_Signal", "Drawdown_20", "Low_3", "Vol_Ratio5"]}
 
 
+# --- 추세추종 스캐너 ---
 TREND_SELL_RULE = "손절 도달 시 전량 / +2R에서 절반 / 나머지 고점-3ATR 트레일링 또는 20일선 종가 이탈 / 최대 120거래일"
 
 
@@ -1316,6 +1318,7 @@ def evaluate_trend_signal(df: pd.DataFrame, market_bullish: bool = True) -> dict
     }
 
 
+# --- 3단계 국면 스캐너 ---
 GEMINI_SELL_RULE = "손절 도달 시 전량 / +2R에서 절반 / 나머지 고점-3ATR 트레일링 또는 20일선 종가 이탈 / 최대 120거래일"
 
 
@@ -1391,6 +1394,7 @@ def evaluate_gemini_signal(df: pd.DataFrame, regime: str = "횡보", index_ret60
     }
 
 
+# --- 단타 스캐너 (RVOL+VWAP+ORB/볼린저 돌파) ---
 DAYTRADE_SELL_RULE = ("손절 도달 시 전량 / +1.5R에서 절반 매도 / 나머지는 VWAP 종가 이탈 시 매도 / "
                       "돌파 후 30분 내 +0.5R 못 가면 청산 / 15:15까지 전량 청산(익일 보유 금지)")
 
@@ -1571,6 +1575,7 @@ def evaluate_daytrade_approx(current: float, day_open: float, day_high: float,
     }
 
 
+# --- 박무에 스캐너 ---
 BAKMUE_SELL_RULE = ("손절(넥라인 -2%) 도달 시 전량 / +1.5R에서 절반 매도 / 나머지는 "
                     "일봉 종가가 넥라인 또는 25일선 이탈 시 매도 / 최대 10거래일 보유")
 BAKMUE_CONDITION_TEXT = ("조건: 최근 완성 3분봉 거래대금 3억 원 이상(분봉 기준) · 현재가가 "
@@ -2904,10 +2909,51 @@ if st.session_state["current_page"] == "detail" or (
         with tab3:
             st.subheader(f"📊 {name} ({code}) 기본적 분석 & 재무상태")
             profile = fetch_dart_company_profile(code)
+            sector_txt = sector_meta or (f"업종코드 {profile.get('induty_code')}" if profile.get("induty_code") else market)
+            est_dt = profile.get("est_dt") or ""
+            est_txt = f"{est_dt[:4]}-{est_dt[4:6]}-{est_dt[6:8]}" if len(est_dt) == 8 else "-"
+            home_url = profile.get("hm_url") or ""
+            if home_url and not home_url.startswith("http"):
+                home_url = f"https://{home_url}"
+
             c1, c2, c3 = st.columns(3)
-            c1.metric("사업분야 / 시장", f"{sector_meta or market} · {market}")
+            c1.metric("사업분야 / 시장", f"{sector_txt} · {market}")
             c2.metric("대표이사", profile.get("ceo_nm") or "-")
-            c3.metric("결산월", f"{profile.get('acc_mt') or '-'}월")
+            c3.metric("설립일 / 결산월", f"{est_txt} / {profile.get('acc_mt') or '-'}월")
+            if profile.get("adres"):
+                st.caption(f"📍 본사 주소: {profile['adres']}")
+            if home_url:
+                st.caption(f"🌐 홈페이지: [{home_url}]({home_url})")
+
+            p_info_tab = fetch_kis_price_info(code) if (KIS_APP_KEY and KIS_APP_SECRET) else {}
+            per = float(p_info_tab.get("per", 0) or 0)
+            pbr = float(p_info_tab.get("pbr", 0) or 0)
+            eps = float(p_info_tab.get("eps", 0) or 0)
+            bps = float(p_info_tab.get("bps", 0) or 0)
+            fc1, fc2, fc3, fc4 = st.columns(4)
+            fc1.metric("PER (주가수익비율)", f"{per:.2f}배" if per > 0 else "-")
+            fc2.metric("PBR (주가순자산비율)", f"{pbr:.2f}배" if pbr > 0 else "-")
+            fc3.metric("EPS (주당순이익)", f"{eps:,.0f}원" if eps != 0 else "-")
+            fc4.metric("BPS (주당순자산)", f"{bps:,.0f}원" if bps > 0 else "-")
+
+            fair_per10 = round_to_krx_tick(eps * 10) if eps > 0 else 0
+            fair_graham = round_to_krx_tick((22.5 * eps * bps) ** 0.5) if (eps > 0 and bps > 0) else 0
+            st.markdown("#### 💡 간이 적정주가 (참고용)")
+            gc1, gc2, gc3 = st.columns(3)
+            gc1.metric("현재가", f"{last_close:,}원")
+            gc2.metric("수익가치 (EPS × 10배)", f"{fair_per10:,}원" if fair_per10 > 0 else "-")
+            gc3.metric("그레이엄 적정가", f"{fair_graham:,}원" if fair_graham > 0 else "-")
+
+            with st.expander("📖 PER · PBR · EPS · BPS · ROE · 부채비율 쉬운 설명 보기", expanded=False):
+                st.markdown("""
+                * **PER (주가수익비율 = 주가 ÷ EPS):** 지금 주가가 1년 벌어들인 이익의 몇 배인가를 나타냅니다.
+                * **PBR (주가순자산비율 = 주가 ÷ BPS):** 회사가 가진 순자산 대비 주가가 몇 배인가입니다.
+                * **EPS (주당순이익):** 주식 1주가 1년 동안 번 순이익입니다.
+                * **BPS (주당순자산):** 청산 시 주식 1주에 돌아가는 자산입니다.
+                * **ROE (자기자본이익률):** 자본 대비 이익률입니다.
+                * **부채비율:** 자기자본 대비 빚의 비율입니다.
+                """)
+
             if dart:
                 fs_hist = fetch_dart_financial_history(code, years=5)
                 if not fs_hist.empty:
@@ -2933,11 +2979,38 @@ if st.session_state["current_page"] == "detail" or (
                     news_items.append((t.text.strip(), href if href.startswith("http") else f"https://finance.naver.com{href}"))
             except Exception:
                 pass
+            if not news_items:
+                try:
+                    res_rss = requests.get(f"https://news.google.com/rss/search?q={quote(name + ' 주가')}&hl=ko&gl=KR&ceid=KR:ko", headers=headers, timeout=10)
+                    for item in BeautifulSoup(res_rss.text, "xml").select("item")[:10]:
+                        if item.title and item.link:
+                            news_items.append((item.title.text.strip(), item.link.text.strip()))
+                except Exception:
+                    pass
             pos_words = ["상승", "급등", "신고가", "수주", "계약", "호조", "흑자", "성장", "돌파", "기대", "상향", "매수", "반등"]
             neg_words = ["하락", "급락", "적자", "우려", "악재", "하향", "감소", "부진", "둔화", "리스크", "매도", "유상증자", "손실"]
             pos_cnt = sum(sum(1 for w in pos_words if w in t) for t, _ in news_items)
             neg_cnt = sum(sum(1 for w in neg_words if w in t) for t, _ in news_items)
             ratio = (pos_cnt / (pos_cnt + neg_cnt)) * 100 if (pos_cnt + neg_cnt) > 0 else 50
             st.progress(int(ratio), text=f"뉴스 긍정 심리 지수: {ratio:.0f}% (긍정 {pos_cnt}건 / 부정 {neg_cnt}건)")
+
+            curr_row = df_daily_ind.iloc[-1]
+            vol_ma20 = float(df_daily_ind["Volume"].iloc[-21:-1].mean()) if len(df_daily_ind) >= 21 else float(df_daily_ind["Volume"].mean())
+            vol_ratio20 = (float(curr_row["Volume"]) / vol_ma20) if vol_ma20 > 0 else 0.0
+            ma20_val = float(curr_row["MA20"]) if pd.notna(curr_row["MA20"]) else float(curr_row["Close"])
+            disp20 = (float(curr_row["Close"]) / ma20_val * 100) if ma20_val > 0 else 100.0
+            rsi_val = float(curr_row["RSI"]) if pd.notna(curr_row["RSI"]) else 50.0
+            stoch_k_val = float(curr_row["Stoch_K"]) if pd.notna(curr_row["Stoch_K"]) else 50.0
+            flow_tab4 = summarize_investor_flow(fetch_kis_investor_df(code))
+            f5_txt = _fmt_signed_qty(flow_tab4["sum5"]["외국인"]["qty"]) if flow_tab4["available"] else "-"
+            o5_txt = _fmt_signed_qty(flow_tab4["sum5"]["기관"]["qty"]) if flow_tab4["available"] else "-"
+
+            st.markdown("#### 📉 거래량·수급·모멘텀 보조 지표")
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("거래량 배수(20일)", f"{vol_ratio20:.2f}배")
+            m2.metric("20일선 이격도", f"{disp20:.1f}%")
+            m3.metric("RSI(14) / 스토캐K", f"{rsi_val:.1f} / {stoch_k_val:.1f}")
+            m4.metric("5일 외인 / 기관", f"{f5_txt} / {o5_txt}")
+
             for title_text, link in news_items:
                 st.markdown(f"- [{title_text}]({link})")
