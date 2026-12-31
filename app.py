@@ -22,7 +22,9 @@ try:
 except ImportError:
     WS_AVAILABLE = False
 
-# 1. 페이지 기본 설정 (모바일을 위해 사이드바 기본 접힘)
+# 1. 페이지 기본 설정
+# 사이드바는 auto 대신 collapsed로 고정한다. auto는 화면 폭 판정에 따라
+# 초기 상태가 달라져 모바일 첫 접속에서 접힘이 불안정할 수 있다.
 st.set_page_config(
     page_title="한국 주식 통합 분석기 (모바일 MTS + Supabase 영구저장)",
     page_icon="📈",
@@ -616,7 +618,7 @@ st.markdown(
         background-color: #ffffff !important;
         color: #17202b !important;
     }
-    .stApp, section.main, [data-testid="stAppViewContainer"], [data-testid="stVerticalBlock"] { overflow: visible !important; }
+    /* overflow를 visible로 강제하면 접힌 사이드바가 본문 위로 비쳐 보일 수 있어 기본값을 둔다 */
 
     /* Streamlit 고정 헤더 아래로 제목이 들어가지 않게 본문 상단 여백 확보 */
     [data-testid="stHeader"] {
@@ -648,6 +650,31 @@ st.markdown(
     [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p { color: #526173 !important; }
     .stApp a { color: #175cd3 !important; text-decoration-color: #84adff !important; }
     .stApp code, .stApp pre { background-color: #eef2f7 !important; color: #17202b !important; }
+
+    /* 경고/정보 상자: 다크 테마 배경이 남으면 진한 글자와 겹쳐 읽을 수 없으므로
+       종류별로 연한 배경 + 진한 글자를 한 쌍으로 고정한다 */
+    [data-testid="stAlert"] {
+        background-color: #f1f5f9 !important;
+        color: #17202b !important;
+        border: 1px solid #cbd5e1 !important;
+    }
+    [data-testid="stAlert"] p, [data-testid="stAlert"] span,
+    [data-testid="stAlert"] li, [data-testid="stAlert"] strong,
+    [data-testid="stAlert"] [data-testid="stMarkdownContainer"] p {
+        color: #17202b !important;
+    }
+    [data-testid="stAlert"]:has([data-testid="stAlertContentInfo"]) {
+        background-color: #eff6ff !important; border-color: #93c5fd !important;
+    }
+    [data-testid="stAlert"]:has([data-testid="stAlertContentWarning"]) {
+        background-color: #fffbeb !important; border-color: #f59e0b !important;
+    }
+    [data-testid="stAlert"]:has([data-testid="stAlertContentError"]) {
+        background-color: #fef2f2 !important; border-color: #f87171 !important;
+    }
+    [data-testid="stAlert"]:has([data-testid="stAlertContentSuccess"]) {
+        background-color: #f0fdf4 !important; border-color: #4ade80 !important;
+    }
 
     /* 사이드바: 배경과 모든 라벨/선택지 글자색을 함께 고정 */
     [data-testid="stSidebar"], [data-testid="stSidebar"] > div:first-child,
@@ -775,7 +802,7 @@ st.markdown(
             padding-top: 4.5rem !important;
             padding-left: 0.65rem !important;
             padding-right: 0.65rem !important;
-            padding-bottom: 8rem !important;
+            padding-bottom: 9rem !important; /* 하단 Streamlit 배지가 표 마지막 행을 가리지 않게 */
         }
         .mts-sticky-stock-header { top: 4rem; }
         h1 { font-size: 1.35rem !important; }
@@ -789,7 +816,17 @@ st.markdown(
             line-height: 1.2 !important;
         }
         .stButton > button p { font-size: 0.86rem !important; line-height: 1.2 !important; }
-        [data-testid="stSidebar"] { min-width: min(86vw, 340px) !important; }
+        /* 펼친 상태에서만 너비를 지정한다. 접힌 상태에 min-width가 걸리면
+           Streamlit의 음수 margin과 어긋나 왼쪽에 회색 띠 잔상이 남고 본문이 밀린다 */
+        [data-testid="stSidebar"][aria-expanded="true"] {
+            width: min(86vw, 340px) !important;
+            min-width: min(86vw, 340px) !important;
+            max-width: 340px !important;
+        }
+        [data-testid="stSidebar"][aria-expanded="false"] {
+            min-width: 0 !important;
+            box-shadow: none !important;
+        }
         div[data-testid="stMetric"] { padding: 6px 8px !important; }
         div[data-testid="stMetricLabel"] p { font-size: 11px !important; }
         div[data-testid="stMetricValue"] { font-size: 15px !important; }
@@ -806,18 +843,30 @@ def _mobile_table_config(df):
     config = {}
     for col in df.columns:
         name = str(col)
-        if name in ("종목명", "차트 모양", "신호 근거", "매도 규칙", "돌파 종류"):
-            width = 96
-        elif name in ("순위", "코드", "시장", "손익비", "일치 수"):
-            width = 50
+        # 셀 텍스트가 잘리지 않도록 넉넉히 잡는다. 열이 많은 표는
+        # 가로 스크롤이 남는 대신 각 셀은 온전히 보이게 하는 쪽을 택했다.
+        if name in ("신호 근거", "매도 규칙"):
+            width = 190
+        elif name in ("종목명",):
+            width = 150
+        elif name in ("차트 모양", "돌파 종류"):
+            width = 130
+        elif name in ("코드",):
+            width = 78
+        elif name in ("시장",):
+            width = 86
+        elif name in ("순위", "일치 수"):
+            width = 54
+        elif name in ("손익비",):
+            width = 66
         elif "등락률" in name or "수익률" in name or "(%)" in name:
-            width = 70
+            width = 86
         elif "거래대금" in name or "현재가" in name or "손절" in name or "목표" in name:
-            width = 80
+            width = 98
         elif len(name) >= 9:
-            width = 104
+            width = 124
         else:
-            width = 76
+            width = 94
         config[col] = st.column_config.Column(width=width)
     return config
 
