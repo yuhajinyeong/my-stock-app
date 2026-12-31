@@ -971,7 +971,7 @@ def _mobile_table_config(df):
         name = str(col)
         # 셀 텍스트가 잘리지 않도록 넉넉히 잡는다. 열이 많은 표는
         # 가로 스크롤이 남는 대신 각 셀은 온전히 보이게 하는 쪽을 택했다.
-        if name in ("신호 근거", "매도 규칙", "조건 근거", "쌍바닥 근거", "시장 국면 경고"):
+        if name in ("신호 근거", "매도 규칙", "조건 근거", "쌍바닥 근거", "시장 국면"):
             width = 190
         elif name in ("종목명",):
             width = 150
@@ -1312,14 +1312,10 @@ def evaluate_rebound_signals(df):
 
 
 
-# --- 추세추종 관찰 스캐너 (2019~2026 탐색적 검증: 판정기준 미통과, 관찰용) ---
-# 검증 요약: 1,234거래, 승률 36.0%, 평균 +0.048R, PF 1.07, 비용 0.5%에서도 +0.028R,
-# 4개 구간 중 3개 양수, 포트폴리오 +15.5%/MDD -20.6%. 단 PF>=1.15 기준 미달이라
-# 실전 투입 근거가 아니며 페이퍼트레이딩으로 새 데이터 확인이 필요합니다.
+# --- 추세추종 스캐너 ---
 TREND_SELL_RULE = "손절 도달 시 전량 / +2R에서 절반 / 나머지 고점-3ATR 트레일링 또는 20일선 종가 이탈 / 최대 120거래일"
 
-def evaluate_trend_signal(df: pd.DataFrame, market_bullish: bool = True,
-                          account_value: float = 10_000_000, risk_pct: float = 1.0) -> dict | None:
+def evaluate_trend_signal(df: pd.DataFrame, market_bullish: bool = True) -> dict | None:
     """종가 확정 기준 추세추종 신호. 다음 거래일 지정가 진입 계획을 반환."""
     if df is None or len(df) < 65:
         return None
@@ -1354,35 +1350,25 @@ def evaluate_trend_signal(df: pd.DataFrame, market_bullish: bool = True,
     if risk_frac > 0.10 or risk_frac < 0.015:
         return None
     target_price = round_to_krx_tick(entry_limit + 2.0 * risk_per_share)
-    qty_by_risk = int((account_value * risk_pct / 100.0) // risk_per_share)
-    qty_by_cap = int((account_value * 0.20) // entry_limit)  # 종목당 비중 상한 20%
-    qty = max(0, min(qty_by_risk, qty_by_cap))
     return {
         "reasons": ", ".join(reasons),
         "entry_limit": entry_limit,
         "cancel_price": cancel_price,
         "stop_loss": stop_loss,
-        "risk_pct": round(-risk_frac * 100, 1),
+        "stop_pct": round(-risk_frac * 100, 1),
         "target_price": target_price,
         "rr_ratio": 2.0,
-        "qty": qty,
-        "position_value": qty * entry_limit,
-        "qty_formula": f"수량=min(계좌×{risk_pct:g}%÷(진입가-손절가), 계좌×20%÷진입가)",
         "sell_rule": TREND_SELL_RULE,
     }
 
 
 
-# --- 3단계 국면 스캐너 (제미나이 제안 반영, 가격 부분만 탐색적 검증) ---
-# 검증 요약(2019~2026, 비용0.35%): 국면스위칭 825거래 승률40.1% 평균+0.161R
-# PF1.25, 비용0.5%에서도 +0.141R. 단 구간 4개 중 2개만 양수, 포트폴리오
-# CAGR+1.26%/MDD-38.4%, 생존편향·다중검정이라 실전 근거로 단정 불가.
-# 펀더멘털(2단계)은 시점별 데이터가 없어 백테스트 제외, 앱에서는 현재
-# 스냅샷 참고 표시만 하고 신호를 막지 않는다(데이터 없으면 '데이터 없음').
+# --- 3단계 국면 스캐너 ---
+# 펀더멘털(2단계)은 현재 스냅샷 참고 표시만 하고 신호를 막지 않는다
+# (데이터 없으면 '데이터 없음').
 GEMINI_SELL_RULE = "손절 도달 시 전량 / +2R에서 절반 / 나머지 고점-3ATR 트레일링 또는 20일선 종가 이탈 / 최대 120거래일"
 
 def evaluate_gemini_signal(df: pd.DataFrame, regime: str = "횡보", index_ret60=None,
-                           account_value: float = 10_000_000, risk_pct: float = 1.0,
                            marcap_eok: float = 0, min_marcap_eok: float = 1000,
                            fundamental: dict = None) -> dict | None:
     """종가 확정 기준 3단계 국면 신호. 하락장이면 None(신규진입 중단)."""
@@ -1403,7 +1389,7 @@ def evaluate_gemini_signal(df: pd.DataFrame, regime: str = "횡보", index_ret60
         stage1 = stage1 and marcap_eok >= min_marcap_eok
     if not stage1:
         return None
-    # 2단계 펀더멘털: 현재 스냅샷 참고용, 신호를 막지 않음(미검증)
+    # 2단계 펀더멘털: 현재 스냅샷 참고용, 신호를 막지 않음
     fundamental = fundamental or {}
     per = float(fundamental.get("per", 0) or 0)
     pbr = float(fundamental.get("pbr", 0) or 0)
@@ -1446,29 +1432,21 @@ def evaluate_gemini_signal(df: pd.DataFrame, regime: str = "횡보", index_ret60
     if risk_frac > 0.10 or risk_frac < 0.015:
         return None
     target_price = round_to_krx_tick(entry_limit + 2.0 * risk_per_share)
-    qty = max(0, min(int((account_value * risk_pct / 100.0) // risk_per_share),
-                     int((account_value * 0.20) // entry_limit)))
     return {
         "regime": regime, "reasons": ", ".join(reasons),
         "stage1": f"통과(거래대금 {amt20/1e8:,.0f}억원, 시총 {marcap_txt})",
         "stage2": f"{stage2} · {fund_txt} · 신호 차단 안 함",
         "stage3": "통과",
         "entry_limit": entry_limit, "cancel_price": cancel_price,
-        "stop_loss": stop_loss, "risk_pct": round(-risk_frac * 100, 1),
+        "stop_loss": stop_loss, "stop_pct": round(-risk_frac * 100, 1),
         "target_price": target_price, "rr_ratio": 2.0,
-        "qty": qty, "position_value": qty * entry_limit,
-        "qty_formula": f"수량=min(계좌×{risk_pct:g}%÷(진입가-손절가), 계좌×20%÷진입가)",
         "sell_rule": GEMINI_SELL_RULE, "sharpe60": round(sharpe60, 2),
     }
 
 
-# --- 단타 스캐너 (제미나이안: RVOL+VWAP+ORB/볼린저 돌파, 검증 안 됨) ---
-# 경고: 분봉 백테스트를 하지 않았다. 단타는 수수료·세금·슬리피지·호가 공백의
-# 영향이 커서 일봉 전략보다 비용에 훨씬 민감하다. 승률/수익 주장은 근거가 없다.
+# --- 단타 스캐너 (RVOL+VWAP+ORB/볼린저 돌파) ---
 DAYTRADE_SELL_RULE = ("손절 도달 시 전량 / +1.5R에서 절반 매도 / 나머지는 VWAP 종가 이탈 시 매도 / "
                       "돌파 후 30분 내 +0.5R 못 가면 청산 / 15:15까지 전량 청산(익일 보유 금지)")
-DAYTRADE_WARNING = ("⚠️ 단타 스캐너는 검증 안 됨: 분봉 백테스트를 하지 않았고, 단타는 비용·슬리피지 "
-                    "영향이 큽니다. 신호는 관찰·기록용으로만 보세요.")
 
 
 def calc_vwap(minute_df: pd.DataFrame) -> float:
@@ -1499,9 +1477,8 @@ def resample_5min(minute_df: pd.DataFrame) -> pd.DataFrame:
     ).dropna(subset=["Open", "Close"])
 
 
-def _daytrade_plan(current: float, breakout_bar_open: float, account_value: float,
-                   risk_pct: float, market_bullish: bool) -> dict | None:
-    """진입 상한/손절/목표/수량 계산. 손절은 진입가-3%와 돌파봉 시가 중
+def _daytrade_plan(current: float, breakout_bar_open: float) -> dict | None:
+    """진입 상한/손절/목표 계산. 손절은 진입가-3%와 돌파봉 시가 중
     높은 가격(더 타이트한 쪽), 단 손절폭이 0.7% 미만이면 노이즈로 보고 취소."""
     entry_limit = round_to_krx_tick(current * 1.003)  # 현재가 +0.3%까지만 추격
     stop_raw = max(entry_limit * 0.97, float(breakout_bar_open or 0))
@@ -1512,19 +1489,12 @@ def _daytrade_plan(current: float, breakout_bar_open: float, account_value: floa
     if risk_per_share / entry_limit > 0.035:
         return None
     target_price = round_to_krx_tick(entry_limit + 1.5 * risk_per_share)
-    eff_risk_pct = risk_pct if market_bullish else risk_pct * 0.5
-    qty = max(0, min(int((account_value * eff_risk_pct / 100.0) // risk_per_share),
-                     int((account_value * 0.10) // entry_limit)))  # 종목당 비중 상한 10%
     return {
         "entry_limit": entry_limit,
         "stop_loss": stop_loss,
         "stop_pct": round(-risk_per_share / entry_limit * 100, 2),
         "target_price": target_price,
         "rr_ratio": 1.5,
-        "qty": qty,
-        "position_value": qty * entry_limit,
-        "qty_formula": (f"수량=min(계좌×{eff_risk_pct:g}%÷(진입가-손절가), 계좌×10%÷진입가)"
-                        + ("" if market_bullish else " · 지수 20일선 아래라 리스크 절반")),
         "sell_rule": DAYTRADE_SELL_RULE,
     }
 
@@ -1532,8 +1502,8 @@ def _daytrade_plan(current: float, breakout_bar_open: float, account_value: floa
 def evaluate_daytrade_signal(minute_df: pd.DataFrame, baseline_cum_volumes=None,
                              amount_rank: int = None, min_amount_eok: float = 300,
                              min_rvol: float = 3.0, chg_min: float = 3.0, chg_max: float = 12.0,
-                             market_bullish: bool = True, account_value: float = 10_000_000,
-                             risk_pct: float = 0.5, breakout_lookback_bars: int = 3) -> dict | None:
+                             market_bullish: bool = True,
+                             breakout_lookback_bars: int = 3) -> dict | None:
     """1분봉 DataFrame(당일, 인덱스=시각)으로 단타 신호를 평가한다.
 
     조건(제미나이안): 거래대금 300억 이상 또는 상위 30위, RVOL>=3,
@@ -1592,10 +1562,10 @@ def evaluate_daytrade_signal(minute_df: pd.DataFrame, baseline_cum_volumes=None,
         if "볼린저 상단 돌파" not in breakout[0]:
             return None
     kinds, breakout_time, breakout_open = breakout
-    plan = _daytrade_plan(current, breakout_open, account_value, risk_pct, market_bullish)
+    plan = _daytrade_plan(current, breakout_open)
     if plan is None:
         return None
-    regime_warning = "" if market_bullish else "지수 20일선 아래: 알림 주의, 권장 수량 절반으로 축소"
+    regime_warning = "" if market_bullish else "지수 20일선 아래"
     return {
         "current": int(current), "day_open": int(day_open),
         "chg_from_open_pct": round(chg_from_open, 2),
@@ -1629,8 +1599,8 @@ def evaluate_daytrade_approx(current: float, day_open: float, day_high: float,
                              amount: float, volume: float, avg_daily_volume: float,
                              amount_rank: int = None, min_amount_eok: float = 300,
                              min_rvol: float = 3.0, chg_min: float = 3.0, chg_max: float = 12.0,
-                             market_bullish: bool = True, account_value: float = 10_000_000,
-                             risk_pct: float = 0.5, now: datetime = None) -> dict | None:
+                             market_bullish: bool = True,
+                             now: datetime = None) -> dict | None:
     """분봉 미연동 시 근사 평가. VWAP=거래대금/거래량, RVOL은 시간대 비중
     근사로 나눈 값, 돌파는 '당일 고점 근접'으로 대체한다. 정확하지 않다."""
     now = now or datetime.now()
@@ -1651,10 +1621,10 @@ def evaluate_daytrade_approx(current: float, day_open: float, day_high: float,
         return None
     if day_high <= 0 or current < day_high * 0.998:
         return None
-    plan = _daytrade_plan(current, day_open, account_value, risk_pct, market_bullish)
+    plan = _daytrade_plan(current, day_open)
     if plan is None:
         return None
-    regime_warning = "" if market_bullish else "지수 20일선 아래: 알림 주의, 권장 수량 절반으로 축소"
+    regime_warning = "" if market_bullish else "지수 20일선 아래"
     return {
         "current": int(current), "day_open": int(day_open),
         "chg_from_open_pct": round(chg_from_open, 2),
@@ -1671,7 +1641,7 @@ def evaluate_daytrade_approx(current: float, day_open: float, day_high: float,
     }
 
 
-# --- 박무에 스캐너 (3분봉 거래대금 + 일봉 25일선 + 일봉 쌍바닥 돌파, 검증 안 됨) ---
+# --- 박무에 스캐너 (3분봉 거래대금 + 일봉 25일선 + 일봉 쌍바닥 돌파) ---
 # 조건 해석(화면에도 동일하게 표시):
 #  1) 3분봉 거래대금만 분봉 기준: KIS 1분봉을 3분봉으로 집계하고, 가장 최근
 #     '완성된' 3분봉 거래대금이 3억 원 이상. 형성 중인 마지막 3분봉은 제외한다.
@@ -1681,11 +1651,8 @@ def evaluate_daytrade_approx(current: float, day_open: float, day_high: float,
 #     대비 3% 이내, 간격 10~60거래일, 좌우 3일 스윙 저점)이 있고, 두 저점 사이
 #     최고가인 넥라인(평균 저점보다 2~15% 높음)을 최근 5거래일 안에 일봉 종가로
 #     상향 돌파했으며, 현재가도 넥라인 위에 있는 경우.
-# 경고: 이 결합 조건은 백테스트를 하지 않았다. 승률/수익 주장은 근거가 없다.
 BAKMUE_SELL_RULE = ("손절(넥라인 -2%) 도달 시 전량 / +1.5R에서 절반 매도 / 나머지는 "
                     "일봉 종가가 넥라인 또는 25일선 이탈 시 매도 / 최대 10거래일 보유")
-BAKMUE_WARNING = ("⚠️ 박무에 스캐너는 검증 안 됨: 3분봉 거래대금 + 일봉 쌍바닥 결합 조건의 "
-                  "백테스트를 하지 않았고, 비용·슬리피지 영향이 큽니다. 신호는 관찰·기록용으로만 보세요.")
 BAKMUE_CONDITION_TEXT = ("조건: 최근 완성 3분봉 거래대금 3억 원 이상(분봉 기준) · 현재가가 "
                          "일봉 25일선 위 · 일봉 쌍바닥(최근 120일, 두 저점 차이 3% 이내·간격 "
                          "10~60일) 넥라인을 최근 5거래일 안에 일봉 종가로 돌파하고 현재가도 "
@@ -1824,8 +1791,7 @@ def find_daily_double_bottom_breakout(daily_df: pd.DataFrame, lookback: int = 12
 
 def evaluate_bakmue_signal(minute_df: pd.DataFrame, daily_df: pd.DataFrame,
                            min_amount_3m: float = 300_000_000,
-                           market_bullish: bool = True, account_value: float = 10_000_000,
-                           risk_pct: float = 0.5) -> dict | None:
+                           market_bullish: bool = True) -> dict | None:
     """박무에 조건을 평가한다.
 
     3분봉 거래대금만 분봉 기준이고, 25일선과 쌍바닥은 일봉 기준이다.
@@ -1873,10 +1839,7 @@ def evaluate_bakmue_signal(minute_df: pd.DataFrame, daily_df: pd.DataFrame,
         return None
     target_price = round_to_krx_tick(entry_limit + 1.5 * risk_per_share)
     measured_move = round_to_krx_tick(pattern["neckline"] + (pattern["neckline"] - pattern["avg_low"]))
-    eff_risk_pct = risk_pct if market_bullish else risk_pct * 0.5
-    qty = max(0, min(int((account_value * eff_risk_pct / 100.0) // risk_per_share),
-                     int((account_value * 0.10) // entry_limit)))
-    regime_warning = "" if market_bullish else "지수 20일선 아래: 알림 주의, 권장 수량 절반으로 축소"
+    regime_warning = "" if market_bullish else "지수 20일선 아래"
     return {
         "current": int(current),
         "signal_bar_time": bars3.index[-1].strftime("%H:%M"),
@@ -1900,10 +1863,6 @@ def evaluate_bakmue_signal(minute_df: pd.DataFrame, daily_df: pd.DataFrame,
         "stop_pct": round(-risk_per_share / entry_limit * 100, 2),
         "target_price": target_price,
         "rr_ratio": 1.5,
-        "qty": qty,
-        "position_value": qty * entry_limit,
-        "qty_formula": (f"수량=min(계좌×{eff_risk_pct:g}%÷(진입가-손절가), 계좌×10%÷진입가)"
-                        + ("" if market_bullish else " · 지수 20일선 아래라 리스크 절반")),
         "sell_rule": BAKMUE_SELL_RULE,
     }
 
@@ -2362,23 +2321,23 @@ def render_live_signal_banner(code, ohlcv_df, params, market, index_dict, sensit
     lv = calc_dynamic_price_levels(df_ind, vp_lookback=120)
     mkt_ok = is_market_bullish(market, index_dict)
     prefix = f"🟢 **[장중 실시간 {live_time} 기준]** " if live_time else "📅 **[종가 확정 기준]** "
-    mkt_note = "" if mkt_ok else " *(주의: 현재 지수 20일선 하회 조정장)*"
+    mkt_note = "" if mkt_ok else " *(현재 지수 20일선 하회 조정장)*"
     plan_txt = f"손절 {lv['stop_loss']:,}원 ({lv['stop_pct']:+.1f}%) | 목표 {lv['target_price']:,}원 ({lv['target_pct']:+.1f}%) | 손익비 1:{lv['rr_ratio']}"
     if gemini_res:
-        st.warning(
-            f"{prefix}🧭 **3단계 국면 신호({regime}장, 탐색적 검증)** {gemini_res['reasons']} | "
+        st.success(
+            f"{prefix}🧭 **3단계 국면 신호({regime}장)** {gemini_res['reasons']} | "
             f"1단계 {gemini_res['stage1']} | 2단계 {gemini_res['stage2']} | "
             f"다음날 지정가 상한 {gemini_res['entry_limit']:,}원, 시가 {gemini_res['cancel_price']:,}원 이상 갭이면 취소 | "
-            f"손절 {gemini_res['stop_loss']:,}원 ({gemini_res['risk_pct']:+.1f}%) | 목표 {gemini_res['target_price']:,}원 (1:{gemini_res['rr_ratio']}) | "
+            f"손절 {gemini_res['stop_loss']:,}원 ({gemini_res['stop_pct']:+.1f}%) | 목표 {gemini_res['target_price']:,}원 (1:{gemini_res['rr_ratio']}) | "
             f"매도: {gemini_res['sell_rule']}{mkt_note}"
         )
     elif regime == "하락":
         st.info(f"{prefix}🧭 현재 {market} 하락장이라 3단계 국면 스캐너는 신규진입을 중단합니다{mkt_note}")
     if trend_res:
-        st.warning(
-            f"{prefix}🧭 **추세추종 관찰 신호(검증 미통과)** {trend_res['reasons']} | "
+        st.success(
+            f"{prefix}🧭 **추세추종 신호** {trend_res['reasons']} | "
             f"다음날 지정가 상한 {trend_res['entry_limit']:,}원, 시가 {trend_res['cancel_price']:,}원 이상 갭이면 취소 | "
-            f"손절 {trend_res['stop_loss']:,}원 ({trend_res['risk_pct']:+.1f}%) | 목표 {trend_res['target_price']:,}원 (1:{trend_res['rr_ratio']}) | "
+            f"손절 {trend_res['stop_loss']:,}원 ({trend_res['stop_pct']:+.1f}%) | 목표 {trend_res['target_price']:,}원 (1:{trend_res['rr_ratio']}) | "
             f"매도: {trend_res['sell_rule']}{mkt_note}"
         )
     if len(sigs) >= 2 or shape_res:
@@ -2464,45 +2423,35 @@ with st.sidebar:
     st.header("🎯 종목 스캐너 (6종)")
     scan_mode = st.radio(
         "검색 전략 선택",
-        ["⚡ 단타 스캐너 (RVOL+VWAP+돌파, 검증 안 됨)", "박무에 스캐너 (3분봉 거래대금·일봉 쌍바닥, 검증 안 됨)", "🧭 3단계 국면 스캐너 (탐색적 검증)", "🧭 추세추종 관찰 스캐너 (검증 미통과)", "반등 초입 스캐너 (지표 기반)", "📐 차트 모양 기반 스캐너"],
+        ["⚡ 단타 스캐너", "박무에 스캐너", "🧭 3단계 국면 스캐너", "🧭 추세추종 스캐너", "반등 초입 스캐너 (지표 기반)", "📐 차트 모양 기반 스캐너"],
     )
-    if scan_mode == "⚡ 단타 스캐너 (RVOL+VWAP+돌파, 검증 안 됨)":
-        st.warning(DAYTRADE_WARNING)
-        st.caption("조건: 거래대금 300억 이상 또는 상위 30위 · RVOL 3배 이상 · 현재가>VWAP · 시가 대비 +3~+12% · 5분봉 ORB/볼린저 상단 돌파(최근 15분). 지수가 20일선 아래면 권장 수량을 절반으로 줄입니다. KIS 키가 있으면 1분봉으로, 없으면 근사치로 계산하며 결과에 표시합니다.")
+    if scan_mode == "⚡ 단타 스캐너":
+        st.caption("조건: 거래대금 300억 이상 또는 상위 30위 · RVOL 3배 이상 · 현재가>VWAP · 시가 대비 +3~+12% · 5분봉 ORB/볼린저 상단 돌파(최근 15분). KIS 키가 있으면 1분봉으로, 없으면 근사치로 계산하며 결과에 표시합니다.")
         dt_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 10, 50, 30, step=5, key="dt_scan_cnt")
         dt_min_amt_eok = st.number_input("최소 거래대금 (억 원, 상위 30위는 예외)", min_value=0, max_value=5000, value=300, step=50, key="dt_min_amt")
         dt_min_rvol = st.number_input("최소 RVOL (배)", min_value=1.0, max_value=10.0, value=3.0, step=0.5, key="dt_min_rvol")
         dt_baseline_days = st.slider("RVOL 기준선 (과거 며칠 동시간대 평균)", 3, 10, 5, key="dt_base_days")
         dt_hide_bearish = st.checkbox("지수 20일선 아래면 신호 숨기기", value=False, key="dt_hide_bear")
         dt_force_approx = st.checkbox("분봉 대신 근사치로 계산 (호출 절약)", value=False, key="dt_approx")
-        dt_account = st.number_input("계좌 금액 (원, 수량 계산용)", min_value=100000, value=10000000, step=1000000, key="dt_account")
-        dt_risk_pct = st.number_input("거래당 리스크 (%)", min_value=0.1, max_value=2.0, value=0.5, step=0.1, key="dt_risk")
         run_unified_btn = st.button("단타 스캔 시작", type="primary", use_container_width=True)
-    elif scan_mode == "박무에 스캐너 (3분봉 거래대금·일봉 쌍바닥, 검증 안 됨)":
-        st.warning(BAKMUE_WARNING)
+    elif scan_mode == "박무에 스캐너":
         st.caption(BAKMUE_CONDITION_TEXT)
         bk_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 10, 100, 50, step=10, key="bk_scan_cnt")
         bk_min_day_amt_eok = st.number_input("최소 당일 거래대금 (억 원, 유동성 필터)", min_value=0, max_value=5000, value=50, step=10, key="bk_min_day_amt")
         bk_min_amt_3m_eok = st.number_input("최근 완성 3분봉 최소 거래대금 (억 원)", min_value=0.1, max_value=100.0, value=3.0, step=0.5, key="bk_min_amt_3m")
         bk_hide_bearish = st.checkbox("지수 20일선 아래면 신호 숨기기", value=False, key="bk_hide_bear")
-        bk_account = st.number_input("계좌 금액 (원, 수량 계산용)", min_value=100000, value=10000000, step=1000000, key="bk_account")
-        bk_risk_pct = st.number_input("거래당 리스크 (%)", min_value=0.1, max_value=2.0, value=0.5, step=0.1, key="bk_risk")
         run_unified_btn = st.button("박무에 스캔 시작", type="primary", use_container_width=True)
-    elif scan_mode == "🧭 3단계 국면 스캐너 (탐색적 검증)":
-        st.caption("상승장=스퀴즈 돌파, 횡보장=샤프60+20일선 돌파, 하락장=신규진입 중단. 펀더멘털은 현재값 참고 표시만 하고 신호를 막지 않습니다. 탐색적 검증이라 페이퍼트레이딩용입니다.")
+    elif scan_mode == "🧭 3단계 국면 스캐너":
+        st.caption("상승장=스퀴즈 돌파, 횡보장=샤프60+20일선 돌파, 하락장=신규진입 중단. 펀더멘털은 현재값 참고 표시만 하고 신호를 막지 않습니다.")
         gm_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 300, 150, step=10, key="gm_scan_cnt")
         gm_min_amt_eok = st.number_input("최소 거래대금 (억 원)", min_value=0, max_value=5000, value=100, step=50, key="gm_min_amt")
         gm_min_marcap_eok = st.number_input("최소 시가총액 (억 원, 현재값)", min_value=0, max_value=100000, value=1000, step=500, key="gm_min_mc")
-        gm_account = st.number_input("계좌 금액 (원, 수량 계산용)", min_value=100000, value=10000000, step=1000000, key="gm_account")
-        gm_risk_pct = st.number_input("거래당 리스크 (%)", min_value=0.1, max_value=3.0, value=1.0, step=0.1, key="gm_risk")
         run_unified_btn = st.button("3단계 국면 스캔 시작", type="primary", use_container_width=True)
-    elif scan_mode == "🧭 추세추종 관찰 스캐너 (검증 미통과)":
-        st.caption("2019~2026 탐색적 검증에서 PF 기준 미달로 판정 미통과. 관찰·페이퍼트레이딩용입니다.")
+    elif scan_mode == "🧭 추세추종 스캐너":
+        st.caption("조건: 지수 상승장 · 20일선 상향돌파 · 20일선>60일선 · 60일선 상승 · 20일 평균 거래대금 100억 원 이상.")
         tr_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 300, 150, step=10, key="tr_scan_cnt")
         tr_min_amt_eok = st.number_input("최소 거래대금 (억 원)", min_value=0, max_value=5000, value=100, step=50, key="tr_min_amt")
-        tr_account = st.number_input("계좌 금액 (원, 수량 계산용)", min_value=100000, value=10000000, step=1000000, key="tr_account")
-        tr_risk_pct = st.number_input("거래당 리스크 (%)", min_value=0.1, max_value=3.0, value=1.0, step=0.1, key="tr_risk")
-        run_unified_btn = st.button("추세추종 관찰 스캔 시작", type="primary", use_container_width=True)
+        run_unified_btn = st.button("추세추종 스캔 시작", type="primary", use_container_width=True)
     elif scan_mode == "반등 초입 스캐너 (지표 기반)":
         reb_scan_count = st.slider("스캔 대상 (거래대금 상위 N개)", 20, 150, 50, step=10, key="reb_scan_cnt")
         reb_min_match = st.selectbox("최소 일치 지표 수", [1, 2, 3, 4], index=1, format_func=lambda x: f"{x}개 이상 일치", key="reb_min_match")
@@ -2575,8 +2524,7 @@ if run_unified_btn:
     st.session_state["unified_notice"] = ""
     chg_col = "ChangesRatio" if "ChangesRatio" in df_krx.columns else ("ChagesRatio" if "ChagesRatio" in df_krx.columns else None)
 
-    if scan_mode == "⚡ 단타 스캐너 (RVOL+VWAP+돌파, 검증 안 됨)":
-        st.warning(DAYTRADE_WARNING)
+    if scan_mode == "⚡ 단타 스캐너":
         _now_t = datetime.now()
         if not (9 * 60 <= _now_t.hour * 60 + _now_t.minute <= 15 * 60 + 30):
             st.info("지금은 장중(09:00~15:30)이 아닙니다. 결과는 마지막 거래일 데이터 기준이라 실시간 신호가 아닙니다.")
@@ -2626,8 +2574,7 @@ if run_unified_btn:
                         dt_res = evaluate_daytrade_signal(
                             minute_df, baseline_cum_volumes=baseline, amount_rank=d_rank,
                             min_amount_eok=float(dt_min_amt_eok), min_rvol=float(dt_min_rvol),
-                            market_bullish=bullish, account_value=float(dt_account),
-                            risk_pct=float(dt_risk_pct))
+                            market_bullish=bullish)
                 if dt_res is None and not use_minute:
                     lst_high = float(row["High"]) if "High" in row and pd.notna(row["High"]) else lst_close
                     lst_amount = float(row["Amount"]) if "Amount" in row and pd.notna(row["Amount"]) else 0
@@ -2640,8 +2587,7 @@ if run_unified_btn:
                     dt_res = evaluate_daytrade_approx(
                         lst_close, lst_open, lst_high, lst_amount, lst_volume, avg_vol20,
                         amount_rank=d_rank, min_amount_eok=float(dt_min_amt_eok),
-                        min_rvol=float(dt_min_rvol), market_bullish=bullish,
-                        account_value=float(dt_account), risk_pct=float(dt_risk_pct))
+                        min_rvol=float(dt_min_rvol), market_bullish=bullish)
                 if dt_res:
                     found.append({
                         "종목명": d_name, "코드": d_code, "시장": d_mkt,
@@ -2652,21 +2598,19 @@ if run_unified_btn:
                         "돌파 종류": dt_res["breakout_kind"], "돌파 시각": dt_res["breakout_time"],
                         "ORB/당일고점": dt_res["orb_high"],
                         "데이터 품질": dt_res["data_quality"],
-                        "시장 국면 경고": dt_res["regime_warning"] or ("지수 20일선 위" if bullish else ""),
+                        "시장 국면": dt_res["regime_warning"] or ("지수 20일선 위" if bullish else ""),
                         "진입 지정가 상한": dt_res["entry_limit"],
                         "손절가": dt_res["stop_loss"], "손절폭(%)": dt_res["stop_pct"],
                         "목표가(+1.5R)": dt_res["target_price"], "손익비": dt_res["rr_ratio"],
-                        "권장 수량(주)": dt_res["qty"], "예상 투입금액": dt_res["position_value"],
-                        "수량 계산식": dt_res["qty_formula"],
                         "매도 규칙": dt_res["sell_rule"],
                     })
             except Exception:
                 pass
             prog.progress((idx + 1) / max(1, len(candidates)), text=f"단타 스캔 ({idx+1}/{len(candidates)}): {d_name}")
         prog.empty()
-        st.session_state["unified_mode_label"] = "⚡ 단타 (검증 안 됨)"
+        st.session_state["unified_mode_label"] = "⚡ 단타"
         st.session_state["unified_results"] = pd.DataFrame(found).sort_values(by="RVOL(배)", ascending=False).reset_index(drop=True) if found else pd.DataFrame()
-    elif scan_mode == "박무에 스캐너 (3분봉 거래대금·일봉 쌍바닥, 검증 안 됨)":
+    elif scan_mode == "박무에 스캐너":
         base_df = df_krx[~df_krx["Name"].astype(str).str.contains("스팩|ETN|ETF|리츠", na=False)].copy()
         if "Amount" in base_df.columns:
             base_df = base_df[pd.to_numeric(base_df["Amount"], errors="coerce").fillna(0) >= bk_min_day_amt_eok * 1_0000_0000]
@@ -2711,8 +2655,7 @@ if run_unified_btn:
                     bk_res = evaluate_bakmue_signal(
                         minute_df, daily_df,
                         min_amount_3m=float(bk_min_amt_3m_eok) * 1e8,
-                        market_bullish=bullish, account_value=float(bk_account),
-                        risk_pct=float(bk_risk_pct))
+                        market_bullish=bullish)
                     if bk_res:
                         found.append({
                             "종목명": b_name, "코드": b_code, "시장": b_mkt,
@@ -2730,12 +2673,10 @@ if run_unified_btn:
                             "돌파일": bk_res["breakout_date"],
                             "측정 목표 참고": bk_res["measured_move"],
                             "데이터 품질": bk_res["data_quality"],
-                            "시장 국면 경고": bk_res["regime_warning"] or ("지수 20일선 위" if bullish else ""),
+                            "시장 국면": bk_res["regime_warning"] or ("지수 20일선 위" if bullish else ""),
                             "진입 지정가 상한": bk_res["entry_limit"],
                             "손절가": bk_res["stop_loss"], "손절폭(%)": bk_res["stop_pct"],
                             "목표가(+1.5R)": bk_res["target_price"], "손익비": bk_res["rr_ratio"],
-                            "권장 수량(주)": bk_res["qty"], "예상 투입금액": bk_res["position_value"],
-                            "수량 계산식": bk_res["qty_formula"],
                             "매도 규칙": bk_res["sell_rule"],
                         })
             except Exception:
@@ -2747,11 +2688,11 @@ if run_unified_btn:
             st.session_state["unified_notice"] = (
                 (st.session_state["unified_notice"] + " " + notice).strip()
             )
-        st.session_state["unified_mode_label"] = "박무에 (검증 안 됨)"
+        st.session_state["unified_mode_label"] = "박무에"
         st.session_state["unified_results"] = (
             pd.DataFrame(found).reset_index(drop=True) if found else pd.DataFrame()
         )
-    elif scan_mode == "🧭 3단계 국면 스캐너 (탐색적 검증)":
+    elif scan_mode == "🧭 3단계 국면 스캐너":
         base_df = df_krx[~df_krx["Name"].astype(str).str.contains("스팩|ETN|ETF|리츠", na=False)].copy()
         if "Amount" in base_df.columns:
             base_df = base_df[base_df["Amount"] >= gm_min_amt_eok * 1_0000_0000]
@@ -2771,14 +2712,12 @@ if run_unified_btn:
                     marcap_eok = float(row["Marcap"]) / 1e8 if "Marcap" in row and pd.notna(row["Marcap"]) else 0
                     gm_res = evaluate_gemini_signal(
                         df_g, regime=regime, index_ret60=idx_ret60,
-                        account_value=float(gm_account), risk_pct=float(gm_risk_pct),
                         marcap_eok=marcap_eok, min_marcap_eok=float(gm_min_marcap_eok))
                     if gm_res:
                         p_info = fetch_kis_price_info(g_code) if (KIS_APP_KEY and KIS_APP_SECRET) else {}
                         if p_info:
                             gm_res = evaluate_gemini_signal(
                                 df_g, regime=regime, index_ret60=idx_ret60,
-                                account_value=float(gm_account), risk_pct=float(gm_risk_pct),
                                 marcap_eok=marcap_eok, min_marcap_eok=float(gm_min_marcap_eok),
                                 fundamental=p_info) or gm_res
                         found.append({
@@ -2792,19 +2731,17 @@ if run_unified_btn:
                             "샤프60": gm_res["sharpe60"],
                             "진입 지정가 상한": gm_res["entry_limit"],
                             "취소 가격(시가 갭)": gm_res["cancel_price"],
-                            "손절가": gm_res["stop_loss"], "손절폭(%)": gm_res["risk_pct"],
+                            "손절가": gm_res["stop_loss"], "손절폭(%)": gm_res["stop_pct"],
                             "1차목표가(+2R)": gm_res["target_price"], "손익비": gm_res["rr_ratio"],
-                            "권장 수량(주)": gm_res["qty"], "예상 투입금액": gm_res["position_value"],
-                            "수량 계산식": gm_res["qty_formula"],
                             "매도 규칙": gm_res["sell_rule"],
                         })
             except Exception:
                 pass
             prog.progress((idx + 1) / max(1, len(candidates)), text=f"3단계 국면 스캔 ({idx+1}/{len(candidates)}): {g_name} ({regime}장)")
         prog.empty()
-        st.session_state["unified_mode_label"] = "🧭 3단계 국면 (탐색적 검증)"
+        st.session_state["unified_mode_label"] = "🧭 3단계 국면"
         st.session_state["unified_results"] = pd.DataFrame(found).reset_index(drop=True) if found else pd.DataFrame()
-    elif scan_mode == "🧭 추세추종 관찰 스캐너 (검증 미통과)":
+    elif scan_mode == "🧭 추세추종 스캐너":
         base_df = df_krx[~df_krx["Name"].astype(str).str.contains("스팩|ETN|ETF|리츠", na=False)].copy()
         if "Amount" in base_df.columns:
             base_df = base_df[base_df["Amount"] >= tr_min_amt_eok * 1_0000_0000]
@@ -2812,7 +2749,7 @@ if run_unified_btn:
         else:
             candidates = base_df.head(tr_scan_count)
         start_tr_day = (datetime.now() - timedelta(days=400)).strftime("%Y-%m-%d")
-        prog = st.progress(0, text="추세추종 관찰 스캔 중...")
+        prog = st.progress(0, text="추세추종 스캔 중...")
         for idx, (_, row) in enumerate(candidates.iterrows()):
             t_code, t_name = row["Code"], row["Name"]
             t_mkt = row["Market"] if "Market" in row else "KOSPI"
@@ -2823,8 +2760,6 @@ if run_unified_btn:
                     tr_res = evaluate_trend_signal(
                         df_t,
                         market_bullish=is_market_bullish(t_mkt, market_indices),
-                        account_value=float(tr_account),
-                        risk_pct=float(tr_risk_pct),
                     )
                     if tr_res:
                         found.append({
@@ -2834,17 +2769,15 @@ if run_unified_btn:
                             "신호 근거": tr_res["reasons"],
                             "진입 지정가 상한": tr_res["entry_limit"],
                             "취소 가격(시가 갭)": tr_res["cancel_price"],
-                            "손절가": tr_res["stop_loss"], "손절폭(%)": tr_res["risk_pct"],
+                            "손절가": tr_res["stop_loss"], "손절폭(%)": tr_res["stop_pct"],
                             "1차목표가(+2R)": tr_res["target_price"], "손익비": tr_res["rr_ratio"],
-                            "권장 수량(주)": tr_res["qty"], "예상 투입금액": tr_res["position_value"],
-                            "수량 계산식": tr_res["qty_formula"],
                             "매도 규칙": tr_res["sell_rule"],
                         })
             except Exception:
                 pass
             prog.progress((idx + 1) / max(1, len(candidates)), text=f"추세추종 스캔 ({idx+1}/{len(candidates)}): {t_name}")
         prog.empty()
-        st.session_state["unified_mode_label"] = "🧭 추세추종 관찰 (검증 미통과)"
+        st.session_state["unified_mode_label"] = "🧭 추세추종"
         st.session_state["unified_results"] = pd.DataFrame(found).reset_index(drop=True) if found else pd.DataFrame()
     elif scan_mode == "반등 초입 스캐너 (지표 기반)":
         base_df = df_krx[~df_krx["Name"].astype(str).str.contains("스팩|ETN|ETF|리츠", na=False)].copy()
@@ -2946,10 +2879,7 @@ elif st.session_state["current_page"] == "scanner":
     else:
         u_df, u_label = st.session_state["unified_results"], st.session_state["unified_mode_label"]
         st.subheader(f"📋 [{u_label}] 검색 결과 (총 {len(u_df)}개)")
-        if "단타" in str(u_label):
-            st.warning(DAYTRADE_WARNING)
         if "박무에" in str(u_label):
-            st.warning(BAKMUE_WARNING)
             st.caption(BAKMUE_CONDITION_TEXT)
         if st.session_state.get("unified_notice"):
             st.info(st.session_state["unified_notice"])
