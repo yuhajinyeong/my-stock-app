@@ -606,14 +606,147 @@ def apply_live_price_to_df(df: pd.DataFrame, code: str) -> tuple[pd.DataFrame, s
 
 
 # 화이트 모드 + 모바일 반응형 CSS + 종목 헤더 상단 고정
+# 주의: 배경만 흰색으로 바꾸면 Streamlit 다크 테마의 연한 글자색이 남아
+# 사이드바/버튼 글자가 보이지 않으므로, 배경과 글자색을 항상 한 쌍으로 고정한다.
 st.markdown(
     """
 <style>
+    :root { color-scheme: light; }
+    html, body, .stApp, [data-testid="stAppViewContainer"] {
+        background-color: #ffffff !important;
+        color: #17202b !important;
+    }
     .stApp, section.main, [data-testid="stAppViewContainer"], [data-testid="stVerticalBlock"] { overflow: visible !important; }
-    .stApp { background-color: #ffffff; color: #1a1f27; }
-    [data-testid="stSidebar"] { background-color: #f7f9fc; }
+
+    /* Streamlit 고정 헤더 아래로 제목이 들어가지 않게 본문 상단 여백 확보 */
+    [data-testid="stHeader"] {
+        background-color: rgba(255, 255, 255, 0.96) !important;
+        color: #17202b !important;
+    }
+    .block-container {
+        padding-top: 4.75rem !important;
+        padding-bottom: 7rem !important; /* 하단 고정 버튼/배지가 마지막 카드를 가리지 않게 스크롤 여유 확보 */
+        scroll-padding-bottom: 7rem;
+    }
+    .block-container h1 {
+        color: #111827 !important;
+        line-height: 1.25 !important;
+        margin-top: 0 !important;
+        padding-top: 0.15rem !important;
+        overflow: visible !important;
+    }
+
+    /* 본문 일반 텍스트 */
+    .stApp p, .stApp li, .stApp label, .stApp span,
+    [data-testid="stMarkdownContainer"], [data-testid="stMarkdownContainer"] p,
+    [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p,
+    [data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] p {
+        color: #26313f !important;
+    }
+    .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6,
+    .stApp strong, .stApp b { color: #111827 !important; }
+    [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p { color: #526173 !important; }
+    .stApp a { color: #175cd3 !important; text-decoration-color: #84adff !important; }
+    .stApp code, .stApp pre { background-color: #eef2f7 !important; color: #17202b !important; }
+
+    /* 사이드바: 배경과 모든 라벨/선택지 글자색을 함께 고정 */
+    [data-testid="stSidebar"], [data-testid="stSidebar"] > div:first-child,
+    [data-testid="stSidebarContent"], [data-testid="stSidebarUserContent"] {
+        background-color: #f4f7fb !important;
+        color: #17202b !important;
+    }
+    [data-testid="stSidebar"] p, [data-testid="stSidebar"] li,
+    [data-testid="stSidebar"] label, [data-testid="stSidebar"] span,
+    [data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2,
+    [data-testid="stSidebar"] h3, [data-testid="stSidebar"] h4,
+    [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p,
+    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
+    [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
+        color: #26313f !important;
+    }
+    [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p { color: #526173 !important; }
+    [data-testid="stSidebar"] div[role="radiogroup"] label,
+    [data-testid="stSidebar"] div[role="radiogroup"] label p,
+    [data-testid="stSidebar"] div[role="checkbox"] label,
+    [data-testid="stSidebar"] div[role="checkbox"] label p {
+        color: #17202b !important;
+        opacity: 1 !important;
+    }
+    [data-testid="stSidebarCollapsedControl"], [data-testid="stSidebarCollapseButton"] {
+        background-color: #ffffff !important;
+        color: #17202b !important;
+        border: 1px solid #cbd5e1 !important;
+        border-radius: 999px !important;
+        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.16) !important;
+    }
+    [data-testid="stSidebarCollapsedControl"] svg, [data-testid="stSidebarCollapseButton"] svg {
+        fill: #17202b !important; color: #17202b !important;
+    }
+
+    /* 버튼: secondary는 흰 배경+진한 글자, primary는 빨간 배경+흰 글자로 고정 */
+    .stButton > button, [data-testid="stBaseButton-secondary"],
+    [data-testid="stFormSubmitButton"] button, [data-testid="stDownloadButton"] button {
+        background-color: #ffffff !important;
+        color: #17202b !important;
+        border: 1px solid #b8c4d4 !important;
+        box-shadow: none !important;
+        opacity: 1 !important;
+    }
+    .stButton > button p, .stButton > button span,
+    [data-testid="stBaseButton-secondary"] p, [data-testid="stBaseButton-secondary"] span {
+        color: #17202b !important;
+    }
+    .stButton > button:hover, [data-testid="stBaseButton-secondary"]:hover {
+        background-color: #eef4fb !important;
+        color: #0f172a !important;
+        border-color: #7c93ad !important;
+    }
+    [data-testid="stBaseButton-primary"], .stButton > button[kind="primary"] {
+        background-color: #d92d20 !important;
+        color: #ffffff !important;
+        border: 1px solid #b42318 !important;
+    }
+    [data-testid="stBaseButton-primary"] p, [data-testid="stBaseButton-primary"] span,
+    .stButton > button[kind="primary"] p, .stButton > button[kind="primary"] span {
+        color: #ffffff !important;
+    }
+    [data-testid="stBaseButton-primary"]:hover, .stButton > button[kind="primary"]:hover {
+        background-color: #b42318 !important; color: #ffffff !important;
+    }
+    .stButton > button:disabled, .stButton > button:disabled p {
+        background-color: #e5e9f0 !important; color: #64748b !important;
+    }
+
+    /* 입력칸/선택칸/펼침 메뉴도 라이트 배경과 진한 글자를 한 쌍으로 고정 */
+    [data-testid="stTextInput"] input, [data-testid="stNumberInput"] input,
+    [data-testid="stTextArea"] textarea,
+    [data-testid="stSelectbox"] div[data-baseweb="select"] > div,
+    [data-testid="stMultiSelect"] div[data-baseweb="select"] > div {
+        background-color: #ffffff !important;
+        color: #17202b !important;
+        border-color: #b8c4d4 !important;
+        -webkit-text-fill-color: #17202b !important;
+    }
+    [data-testid="stTextInput"] input::placeholder, [data-testid="stTextArea"] textarea::placeholder {
+        color: #718096 !important; -webkit-text-fill-color: #718096 !important; opacity: 1 !important;
+    }
+    div[data-baseweb="popover"], div[data-baseweb="menu"], ul[role="listbox"] {
+        background-color: #ffffff !important; color: #17202b !important;
+    }
+    div[data-baseweb="popover"] li, ul[role="listbox"] li { color: #17202b !important; }
+    [data-testid="stExpander"] details, [data-testid="stExpander"] summary {
+        background-color: #ffffff !important; color: #17202b !important; border-color: #d7e0eb !important;
+    }
+    [data-testid="stExpander"] summary p, [data-testid="stExpander"] summary span { color: #17202b !important; }
+    [data-testid="stTabs"] button, [data-testid="stTabs"] button p { color: #334155 !important; }
+    [data-testid="stTabs"] button[aria-selected="true"], [data-testid="stTabs"] button[aria-selected="true"] p {
+        color: #b42318 !important;
+    }
+    [data-testid="stSlider"] [data-testid="stTickBar"] div,
+    [data-testid="stSlider"] [data-testid="stThumbValue"] { color: #334155 !important; }
+
     .mts-sticky-stock-header {
-        position: sticky; top: 46px; z-index: 990;
+        position: sticky; top: 4.25rem; z-index: 990;
         background-color: #ffffff; box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
     }
     div[data-testid="stMetric"] {
@@ -621,25 +754,73 @@ st.markdown(
         padding: 10px 12px; border-radius: 10px;
     }
     div[data-testid="stMetricLabel"], div[data-testid="stMetricLabel"] p {
+        color: #526173 !important;
         font-size: 13px !important; white-space: normal !important;
         line-height: 1.25 !important; overflow: visible !important; text-overflow: unset !important;
     }
     div[data-testid="stMetricValue"], div[data-testid="stMetricValue"] > div {
+        color: #111827 !important;
         font-size: 19px !important; font-weight: 700 !important;
         white-space: normal !important; overflow: visible !important; text-overflow: unset !important;
     }
+
+    /* 표는 컨테이너 폭 안에 두고, 내부 가로 스크롤 영역이 화면 밖으로 밀리지 않게 함 */
+    [data-testid="stDataFrame"], [data-testid="stDataFrame"] > div {
+        max-width: 100% !important;
+        color: #17202b !important;
+    }
+
     @media (max-width: 768px) {
-        .block-container { padding-top: 1.1rem !important; padding-left: 0.5rem !important; padding-right: 0.5rem !important; }
-        .mts-sticky-stock-header { top: 42px; }
-        h1 { font-size: 1.3rem !important; }
+        .block-container {
+            padding-top: 4.5rem !important;
+            padding-left: 0.65rem !important;
+            padding-right: 0.65rem !important;
+            padding-bottom: 8rem !important;
+        }
+        .mts-sticky-stock-header { top: 4rem; }
+        h1 { font-size: 1.35rem !important; }
+        h2 { font-size: 1.15rem !important; }
+        h3 { font-size: 1.02rem !important; }
+        .stButton > button {
+            min-height: 2.65rem !important;
+            padding-left: 0.35rem !important;
+            padding-right: 0.35rem !important;
+            white-space: normal !important;
+            line-height: 1.2 !important;
+        }
+        .stButton > button p { font-size: 0.86rem !important; line-height: 1.2 !important; }
+        [data-testid="stSidebar"] { min-width: min(86vw, 340px) !important; }
         div[data-testid="stMetric"] { padding: 6px 8px !important; }
         div[data-testid="stMetricLabel"] p { font-size: 11px !important; }
         div[data-testid="stMetricValue"] { font-size: 15px !important; }
+        [data-testid="stDataFrame"] { font-size: 12px !important; }
     }
 </style>
 """,
     unsafe_allow_html=True,
 )
+
+
+def _mobile_table_config(df):
+    """모바일 표 열 너비만 조정한다. 값/행 선택 로직은 바꾸지 않는다."""
+    config = {}
+    for col in df.columns:
+        name = str(col)
+        if name in ("종목명", "차트 모양", "신호 근거", "매도 규칙", "돌파 종류"):
+            width = 96
+        elif name in ("순위", "코드", "시장", "손익비", "일치 수"):
+            width = 50
+        elif "등락률" in name or "수익률" in name or "(%)" in name:
+            width = 70
+        elif "거래대금" in name or "현재가" in name or "손절" in name or "목표" in name:
+            width = 80
+        elif len(name) >= 9:
+            width = 104
+        else:
+            width = 76
+        config[col] = st.column_config.Column(width=width)
+    return config
+
 
 if "user_id" not in st.session_state:
     st.session_state["user_id"] = "default"
@@ -2167,7 +2348,7 @@ if st.session_state["current_page"] == "home":
             "등락률(%)": pd.to_numeric(top_df[chg_col_main], errors="coerce").round(2).fillna(0.0) if chg_col_main else 0.0,
             "거래대금(억)": (pd.to_numeric(top_df["Amount"], errors="coerce").fillna(0) / 1_0000_0000).round(0).astype(int),
         })
-        top_event = st.dataframe(disp_top, use_container_width=True, hide_index=True, on_select="rerun", selection_mode="single-row", key="top20_amt_table")
+        top_event = st.dataframe(disp_top, use_container_width=True, hide_index=True, column_config=_mobile_table_config(disp_top), on_select="rerun", selection_mode="single-row", key="top20_amt_table")
         if top_event.selection.rows:
             st.session_state["selected_target"] = disp_top.iloc[top_event.selection.rows[0]]["종목명"]
             st.session_state["current_page"] = "detail"
@@ -2183,7 +2364,7 @@ elif st.session_state["current_page"] == "scanner":
         if "단타" in str(u_label):
             st.warning(DAYTRADE_WARNING)
         if not u_df.empty:
-            u_event = st.dataframe(u_df, use_container_width=True, hide_index=True, on_select="rerun", selection_mode="single-row", key="unified_table")
+            u_event = st.dataframe(u_df, use_container_width=True, hide_index=True, column_config=_mobile_table_config(u_df), on_select="rerun", selection_mode="single-row", key="unified_table")
             if u_event.selection.rows:
                 clicked_name = u_df.iloc[u_event.selection.rows[0]]["종목명"]
                 if st.session_state["selected_target"] != clicked_name:
