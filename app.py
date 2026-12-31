@@ -207,7 +207,7 @@ def get_kis_access_token():
     try:
         url = f"{KIS_BASE_URL}/oauth2/tokenP"
         headers = {"content-type": "application/json; charset=utf-8"}
-        body = {"grant_type": "client_credentials", "appkey": KIS_APP_KEY, "secretkey": KIS_APP_SECRET}
+        body = {"grant_type": "client_credentials", "appkey": KIS_APP_KEY, "appsecret": KIS_APP_SECRET}
         res = requests.post(url, headers=headers, data=json.dumps(body), timeout=5)
         res.raise_for_status()
         data = res.json()
@@ -239,15 +239,6 @@ def fetch_kis_price_info(code: str) -> dict:
     return {}
 
 
-# --- [KIS 투자자별 매매동향: 외국인·기관·개인 수급] ---
-# 근거: KIS Developers 국내주식 기본시세 '주식현재가 투자자' 조회.
-#  GET /uapi/domestic-stock/v1/quotations/inquire-investor, tr_id=FHKST01010900
-#  파라미터: FID_COND_MRKT_DIV_CODE(J), FID_INPUT_ISCD(종목코드)
-#  응답 output[] 일별 행: stck_bsop_date(영업일), stck_clpr(종가),
-#   prsn/frgn/orgn_ntby_qty(개인/외국인/기관 순매수 수량, 주),
-#   prsn/frgn/orgn_ntby_tr_pbmn(개인/외국인/기관 순매수 거래대금, 천원 단위).
-# 주의: 이 환경에는 KIS 키가 없어 실제 호출 테스트를 하지 못했다. 키를 넣은 뒤
-# 첫 실행에서 응답 필드와 금액 단위가 위와 같은지 반드시 확인할 것.
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_kis_investor_df(code: str) -> pd.DataFrame:
     """최근 영업일들의 투자자별 순매수 원본. 키가 없거나 실패하면 빈 DataFrame."""
@@ -275,12 +266,7 @@ def fetch_kis_investor_df(code: str) -> pd.DataFrame:
 
 
 def normalize_investor_df(inv_df: pd.DataFrame) -> pd.DataFrame:
-    """KIS 수급 원본을 날짜 오름차순의 숫자 표로 정리한다.
-
-    반환 열: Date, Close, PersonalQty/ForeignQty/InstitutionQty(주),
-    PersonalAmount/ForeignAmount/InstitutionAmount(원, 천원 필드 환산).
-    없는 필드는 NaN으로 두고 가짜 수치를 만들지 않는다.
-    """
+    """KIS 수급 원본을 날짜 오름차순의 숫자 표로 정리한다."""
     cols = ["Date", "Close", "PersonalQty", "ForeignQty", "InstitutionQty",
             "PersonalAmount", "ForeignAmount", "InstitutionAmount"]
     if inv_df is None or inv_df.empty or "stck_bsop_date" not in inv_df.columns:
@@ -294,7 +280,6 @@ def normalize_investor_df(inv_df: pd.DataFrame) -> pd.DataFrame:
         out[dst] = pd.to_numeric(d.get(src), errors="coerce")
     for src, dst in [("prsn_ntby_tr_pbmn", "PersonalAmount"), ("frgn_ntby_tr_pbmn", "ForeignAmount"),
                      ("orgn_ntby_tr_pbmn", "InstitutionAmount")]:
-        # KIS 순매수 거래대금 필드는 천원 단위라 원으로 환산한다.
         out[dst] = pd.to_numeric(d.get(src), errors="coerce") * 1000.0
     out = out.dropna(subset=["Date"]).drop_duplicates(subset="Date", keep="last")
     return out.sort_values("Date").reset_index(drop=True)[cols]
@@ -342,10 +327,7 @@ def _fmt_signed_eok(v) -> str:
 
 
 def render_investor_flow_section(inv_df: pd.DataFrame):
-    """상세 차트 아래에 항상 보이는 외국인·기관·개인 수급 표.
-
-    차트 표시 항목의 '수급(외인·기관)' 선택 여부와 무관하게 렌더링한다.
-    """
+    """상세 차트 아래에 항상 보이는 외국인·기관·개인 수급 표 + 추정 평균단가 표."""
     st.markdown("#### 👥 외국인·기관·개인 수급 (순매수)")
     summary = summarize_investor_flow(inv_df)
     if not summary["available"]:
@@ -361,6 +343,23 @@ def render_investor_flow_section(inv_df: pd.DataFrame):
         item = summary["latest"][label]
         col.metric(f"{label} 최신일 순매수", _fmt_signed_qty(item["qty"]),
                    _fmt_signed_eok(item["amount"]) if item["amount"] is not None else None)
+
+    st.markdown("##### 📐 기간별 외인·기관 추정 평균단가 (순매수 가중평균)")
+    avg_info = calc_investor_avg_prices(inv_df)
+    avg_df = pd.DataFrame(avg_info["rows"])
+    st.dataframe(
+        avg_df,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "개인 순매수(주)": st.column_config.NumberColumn("개인 순매수(주)", format="%+,d"),
+            "외인 순매수(주)": st.column_config.NumberColumn("외인 순매수(주)", format="%+,d"),
+            "외인 추정 평균단가": st.column_config.NumberColumn("외인 추정 평균단가", format="%,d"),
+            "기관 순매수(주)": st.column_config.NumberColumn("기관 순매수(주)", format="%+,d"),
+            "기관 추정 평균단가": st.column_config.NumberColumn("기관 추정 평균단가", format="%,d"),
+        },
+    )
+
     sum_rows = []
     for label in ["외국인", "기관", "개인"]:
         sum_rows.append({
@@ -387,20 +386,6 @@ def render_investor_flow_section(inv_df: pd.DataFrame):
         st.dataframe(recent_disp, use_container_width=True, hide_index=True, column_config=_mobile_table_config(recent_disp))
 
 
-
-# --- [KIS 분봉 조회: 단타 스캐너용] ---
-# 근거: KIS Developers 국내주식 기본시세
-#  - 주식당일분봉조회: GET /uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice
-#    tr_id=FHKST03010200, 1회 최대 30건(1분봉), 당일만 조회 가능.
-#    파라미터: FID_COND_MRKT_DIV_CODE(J), FID_INPUT_ISCD, FID_INPUT_HOUR_1(HHMMSS),
-#              FID_PW_DATA_INCU_YN(N), FID_ETC_CLS_CODE("")
-#  - 주식일별분봉조회: GET /uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice
-#    tr_id=FHKST03010230, 1회 최대 120건, FID_INPUT_DATE_1(YYYYMMDD)로 과거일자 지정
-#    (보관 한도 약 1년으로 알려져 있음). RVOL 동시간대 기준선 계산에 사용.
-#  - 응답 output2 필드: stck_bsop_date, stck_cntg_hour, stck_oprc, stck_hgpr,
-#    stck_lwpr, stck_prpr(종가), cntg_vol, acml_tr_pbmn(누적 거래대금)
-# 주의: 이 환경에는 KIS 키가 없어 실제 호출 테스트를 하지 못했다. 키를 넣은 뒤
-# 첫 실행에서 응답 필드/건수 제한이 위와 같은지 반드시 확인할 것.
 def _parse_kis_minute_rows(rows) -> pd.DataFrame:
     recs = []
     for r in rows or []:
@@ -428,8 +413,6 @@ def _parse_kis_minute_rows(rows) -> pd.DataFrame:
 
 def fetch_kis_minute_bars(code: str, target_date: str = None, end_time: str = "153000",
                           max_calls: int = 16) -> pd.DataFrame:
-    """1분봉 조회. target_date(YYYYMMDD)가 오늘이거나 None이면 당일 API,
-    과거 날짜면 일별분봉 API를 쓴다. end_time까지의 봉만 반환한다."""
     token = get_kis_access_token()
     if not token:
         return pd.DataFrame()
@@ -481,10 +464,9 @@ def fetch_kis_minute_bars(code: str, target_date: str = None, end_time: str = "1
         oldest = min(str(r.get("stck_cntg_hour", "153000")).zfill(6) for r in rows)
         if oldest <= "090000":
             break
-        # 다음 호출은 가장 이른 봉의 1분 전부터 거슬러 조회
         t = datetime.strptime(oldest, "%H%M%S") - timedelta(minutes=1)
         cursor = t.strftime("%H%M%S")
-        time.sleep(0.05)  # 호출 간격(레이트리밋 완화용, 공식 한도는 계정별 확인 필요)
+        time.sleep(0.05)
     if not frames:
         return pd.DataFrame()
     df = pd.concat(frames)
@@ -540,6 +522,7 @@ def calc_investor_avg_prices(inv_df: pd.DataFrame) -> dict:
             "반영일수": len(sub),
         })
     return {"rows": rows, "available_days": len(d)}
+
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_dart_company_profile(code: str) -> dict:
@@ -733,9 +716,6 @@ def apply_live_price_to_df(df: pd.DataFrame, code: str) -> tuple[pd.DataFrame, s
     return d, live["time"]
 
 
-# 화이트 모드 + 모바일 반응형 CSS + 종목 헤더 상단 고정
-# 주의: 배경만 흰색으로 바꾸면 Streamlit 다크 테마의 연한 글자색이 남아
-# 사이드바/버튼 글자가 보이지 않으므로, 배경과 글자색을 항상 한 쌍으로 고정한다.
 st.markdown(
     """
 <style>
@@ -744,16 +724,13 @@ st.markdown(
         background-color: #ffffff !important;
         color: #17202b !important;
     }
-    /* overflow를 visible로 강제하면 접힌 사이드바가 본문 위로 비쳐 보일 수 있어 기본값을 둔다 */
-
-    /* Streamlit 고정 헤더 아래로 제목이 들어가지 않게 본문 상단 여백 확보 */
     [data-testid="stHeader"] {
         background-color: rgba(255, 255, 255, 0.96) !important;
         color: #17202b !important;
     }
     .block-container {
         padding-top: 4.75rem !important;
-        padding-bottom: 7rem !important; /* 하단 고정 버튼/배지가 마지막 카드를 가리지 않게 스크롤 여유 확보 */
+        padding-bottom: 7rem !important;
         scroll-padding-bottom: 7rem;
     }
     .block-container h1 {
@@ -763,8 +740,6 @@ st.markdown(
         padding-top: 0.15rem !important;
         overflow: visible !important;
     }
-
-    /* 본문 일반 텍스트 */
     .stApp p, .stApp li, .stApp label, .stApp span,
     [data-testid="stMarkdownContainer"], [data-testid="stMarkdownContainer"] p,
     [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p,
@@ -776,9 +751,6 @@ st.markdown(
     [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p { color: #526173 !important; }
     .stApp a { color: #175cd3 !important; text-decoration-color: #84adff !important; }
     .stApp code, .stApp pre { background-color: #eef2f7 !important; color: #17202b !important; }
-
-    /* 경고/정보 상자: 다크 테마 배경이 남으면 진한 글자와 겹쳐 읽을 수 없으므로
-       종류별로 연한 배경 + 진한 글자를 한 쌍으로 고정한다 */
     [data-testid="stAlert"] {
         background-color: #f1f5f9 !important;
         color: #17202b !important;
@@ -801,8 +773,6 @@ st.markdown(
     [data-testid="stAlert"]:has([data-testid="stAlertContentSuccess"]) {
         background-color: #f0fdf4 !important; border-color: #4ade80 !important;
     }
-
-    /* 사이드바: 배경과 모든 라벨/선택지 글자색을 함께 고정 */
     [data-testid="stSidebar"], [data-testid="stSidebar"] > div:first-child,
     [data-testid="stSidebarContent"], [data-testid="stSidebarUserContent"] {
         background-color: #f4f7fb !important;
@@ -835,8 +805,6 @@ st.markdown(
     [data-testid="stSidebarCollapsedControl"] svg, [data-testid="stSidebarCollapseButton"] svg {
         fill: #17202b !important; color: #17202b !important;
     }
-
-    /* 버튼: secondary는 흰 배경+진한 글자, primary는 빨간 배경+흰 글자로 고정 */
     .stButton > button, [data-testid="stBaseButton-secondary"],
     [data-testid="stFormSubmitButton"] button, [data-testid="stDownloadButton"] button {
         background-color: #ffffff !important;
@@ -869,8 +837,6 @@ st.markdown(
     .stButton > button:disabled, .stButton > button:disabled p {
         background-color: #e5e9f0 !important; color: #64748b !important;
     }
-
-    /* 입력칸/선택칸/펼침 메뉴도 라이트 배경과 진한 글자를 한 쌍으로 고정 */
     [data-testid="stTextInput"] input, [data-testid="stNumberInput"] input,
     [data-testid="stTextArea"] textarea,
     [data-testid="stSelectbox"] div[data-baseweb="select"] > div,
@@ -897,7 +863,6 @@ st.markdown(
     }
     [data-testid="stSlider"] [data-testid="stTickBar"] div,
     [data-testid="stSlider"] [data-testid="stThumbValue"] { color: #334155 !important; }
-
     .mts-sticky-stock-header {
         position: sticky; top: 4.25rem; z-index: 990;
         background-color: #ffffff; box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
@@ -916,19 +881,16 @@ st.markdown(
         font-size: 19px !important; font-weight: 700 !important;
         white-space: normal !important; overflow: visible !important; text-overflow: unset !important;
     }
-
-    /* 표는 컨테이너 폭 안에 두고, 내부 가로 스크롤 영역이 화면 밖으로 밀리지 않게 함 */
     [data-testid="stDataFrame"], [data-testid="stDataFrame"] > div {
         max-width: 100% !important;
         color: #17202b !important;
     }
-
     @media (max-width: 768px) {
         .block-container {
             padding-top: 4.5rem !important;
             padding-left: 0.65rem !important;
             padding-right: 0.65rem !important;
-            padding-bottom: 9rem !important; /* 하단 Streamlit 배지가 표 마지막 행을 가리지 않게 */
+            padding-bottom: 9rem !important;
         }
         .mts-sticky-stock-header { top: 4rem; }
         h1 { font-size: 1.35rem !important; }
@@ -942,8 +904,6 @@ st.markdown(
             line-height: 1.2 !important;
         }
         .stButton > button p { font-size: 0.86rem !important; line-height: 1.2 !important; }
-        /* 펼친 상태에서만 너비를 지정한다. 접힌 상태에 min-width가 걸리면
-           Streamlit의 음수 margin과 어긋나 왼쪽에 회색 띠 잔상이 남고 본문이 밀린다 */
         [data-testid="stSidebar"][aria-expanded="true"] {
             width: min(86vw, 340px) !important;
             min-width: min(86vw, 340px) !important;
@@ -965,12 +925,9 @@ st.markdown(
 
 
 def _mobile_table_config(df):
-    """모바일 표 열 너비만 조정한다. 값/행 선택 로직은 바꾸지 않는다."""
     config = {}
     for col in df.columns:
         name = str(col)
-        # 셀 텍스트가 잘리지 않도록 넉넉히 잡는다. 열이 많은 표는
-        # 가로 스크롤이 남는 대신 각 셀은 온전히 보이게 하는 쪽을 택했다.
         if name in ("신호 근거", "매도 규칙", "조건 근거", "쌍바닥 근거", "시장 국면"):
             width = 190
         elif name in ("종목명",):
@@ -1147,10 +1104,7 @@ def is_market_bullish(market_name: str, index_dict: dict, ref_date=None) -> bool
         return True
 
 
-
 def get_market_regime(market_name: str, index_dict: dict):
-    """(국면, 지수60일수익률) 반환. 상승=종가>20일선&20일선상승,
-    하락=종가<60일선&60일선하락, 그 외 횡보. 데이터 없으면 (횡보, None)."""
     m_key = "KOSDAQ" if "KOSDAQ" in str(market_name).upper() else "KOSPI"
     idx_df = index_dict.get(m_key) if index_dict else None
     if idx_df is None or idx_df.empty or len(idx_df) < 65:
@@ -1169,6 +1123,7 @@ def get_market_regime(market_name: str, index_dict: dict):
         return "횡보", ret60
     except Exception:
         return "횡보", None
+
 
 def evaluate_chart_shape(df: pd.DataFrame) -> dict | None:
     if df is None or len(df) < 40:
@@ -1311,12 +1266,10 @@ def evaluate_rebound_signals(df):
     return signals, {k: curr[k] for k in ["MACD", "MACD_Signal", "ADX", "Plus_DI", "Minus_DI", "Stoch_K", "Stoch_D", "RSI", "RSI_Signal", "Drawdown_20", "Low_3", "Vol_Ratio5"]}
 
 
-
-# --- 추세추종 스캐너 ---
 TREND_SELL_RULE = "손절 도달 시 전량 / +2R에서 절반 / 나머지 고점-3ATR 트레일링 또는 20일선 종가 이탈 / 최대 120거래일"
 
+
 def evaluate_trend_signal(df: pd.DataFrame, market_bullish: bool = True) -> dict | None:
-    """종가 확정 기준 추세추종 신호. 다음 거래일 지정가 진입 계획을 반환."""
     if df is None or len(df) < 65:
         return None
     curr, prev = df.iloc[-1], df.iloc[-2]
@@ -1362,16 +1315,12 @@ def evaluate_trend_signal(df: pd.DataFrame, market_bullish: bool = True) -> dict
     }
 
 
-
-# --- 3단계 국면 스캐너 ---
-# 펀더멘털(2단계)은 현재 스냅샷 참고 표시만 하고 신호를 막지 않는다
-# (데이터 없으면 '데이터 없음').
 GEMINI_SELL_RULE = "손절 도달 시 전량 / +2R에서 절반 / 나머지 고점-3ATR 트레일링 또는 20일선 종가 이탈 / 최대 120거래일"
+
 
 def evaluate_gemini_signal(df: pd.DataFrame, regime: str = "횡보", index_ret60=None,
                            marcap_eok: float = 0, min_marcap_eok: float = 1000,
                            fundamental: dict = None) -> dict | None:
-    """종가 확정 기준 3단계 국면 신호. 하락장이면 None(신규진입 중단)."""
     if df is None or len(df) < 210 or regime == "하락":
         return None
     close_s, vol_s = df["Close"].astype(float), df["Volume"].astype(float)
@@ -1381,7 +1330,6 @@ def evaluate_gemini_signal(df: pd.DataFrame, regime: str = "횡보", index_ret60
     prev_ma20 = float(prev["MA20"])
     atr = float(curr["ATR"]) if pd.notna(curr["ATR"]) else close * 0.025
     amt20 = float((close_s * vol_s).tail(20).mean())
-    # 1단계 유니버스/유동성 (시총은 현재값이라 편향 있음, 모르면 막지 않음)
     stage1 = amt20 >= 1e10 and close >= 1000
     marcap_txt = "데이터 없음"
     if marcap_eok and marcap_eok > 0:
@@ -1389,7 +1337,6 @@ def evaluate_gemini_signal(df: pd.DataFrame, regime: str = "횡보", index_ret60
         stage1 = stage1 and marcap_eok >= min_marcap_eok
     if not stage1:
         return None
-    # 2단계 펀더멘털: 현재 스냅샷 참고용, 신호를 막지 않음
     fundamental = fundamental or {}
     per = float(fundamental.get("per", 0) or 0)
     pbr = float(fundamental.get("pbr", 0) or 0)
@@ -1398,7 +1345,6 @@ def evaluate_gemini_signal(df: pd.DataFrame, regime: str = "횡보", index_ret60
         fund_txt = f"PER {per:.1f} / PBR {pbr:.2f}"
     else:
         stage2, fund_txt = "데이터 없음", "PER/PBR 데이터 없음"
-    # 3단계 기술적: 국면별 신호
     bb_mid = close_s.rolling(20).mean()
     bb_std = close_s.rolling(20).std()
     bb_upper = float(bb_mid.iloc[-1] + 2 * bb_std.iloc[-1])
@@ -1417,7 +1363,7 @@ def evaluate_gemini_signal(df: pd.DataFrame, regime: str = "횡보", index_ret60
             return None
         reasons = ["상승장", "스퀴즈 후 볼린저 상단 돌파", f"거래량 {vol_ratio:.1f}배",
                    f"상대강도60 {ret60*100:+.1f}%"]
-    else:  # 횡보
+    else:
         if not (prev_close <= prev_ma20 and close > ma20 and close > ma60
                 and ma20 > ma60 and sharpe60 >= 1.0):
             return None
@@ -1444,13 +1390,11 @@ def evaluate_gemini_signal(df: pd.DataFrame, regime: str = "횡보", index_ret60
     }
 
 
-# --- 단타 스캐너 (RVOL+VWAP+ORB/볼린저 돌파) ---
 DAYTRADE_SELL_RULE = ("손절 도달 시 전량 / +1.5R에서 절반 매도 / 나머지는 VWAP 종가 이탈 시 매도 / "
                       "돌파 후 30분 내 +0.5R 못 가면 청산 / 15:15까지 전량 청산(익일 보유 금지)")
 
 
 def calc_vwap(minute_df: pd.DataFrame) -> float:
-    """당일 VWAP = Σ(전형가격×거래량)/Σ거래량. 거래량이 0이면 NaN."""
     if minute_df is None or minute_df.empty:
         return float("nan")
     vol = minute_df["Volume"].astype(float)
@@ -1462,7 +1406,6 @@ def calc_vwap(minute_df: pd.DataFrame) -> float:
 
 
 def calc_rvol(today_cum_volume: float, baseline_cum_volumes) -> float:
-    """RVOL = 오늘 동시간대 누적거래량 / 과거 동시간대 누적거래량 평균."""
     base = [float(v) for v in (baseline_cum_volumes or []) if v and float(v) > 0]
     if not base or today_cum_volume <= 0:
         return float("nan")
@@ -1478,9 +1421,7 @@ def resample_5min(minute_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _daytrade_plan(current: float, breakout_bar_open: float) -> dict | None:
-    """진입 상한/손절/목표 계산. 손절은 진입가-3%와 돌파봉 시가 중
-    높은 가격(더 타이트한 쪽), 단 손절폭이 0.7% 미만이면 노이즈로 보고 취소."""
-    entry_limit = round_to_krx_tick(current * 1.003)  # 현재가 +0.3%까지만 추격
+    entry_limit = round_to_krx_tick(current * 1.003)
     stop_raw = max(entry_limit * 0.97, float(breakout_bar_open or 0))
     stop_loss = round_to_krx_tick(stop_raw)
     risk_per_share = entry_limit - stop_loss
@@ -1504,13 +1445,6 @@ def evaluate_daytrade_signal(minute_df: pd.DataFrame, baseline_cum_volumes=None,
                              min_rvol: float = 3.0, chg_min: float = 3.0, chg_max: float = 12.0,
                              market_bullish: bool = True,
                              breakout_lookback_bars: int = 3) -> dict | None:
-    """1분봉 DataFrame(당일, 인덱스=시각)으로 단타 신호를 평가한다.
-
-    조건(제미나이안): 거래대금 300억 이상 또는 상위 30위, RVOL>=3,
-    현재가>VWAP, 시가 대비 +3~+12%, 5분봉 ORB(장초반 30분 고가) 또는
-    볼린저(20,2) 상단 돌파가 최근 3개 5분봉(15분) 안에 발생.
-    baseline_cum_volumes: 과거 N일 동시간대 누적거래량 리스트(RVOL 분모).
-    """
     if minute_df is None or len(minute_df) < 35:
         return None
     df = minute_df.sort_index()
@@ -1521,7 +1455,6 @@ def evaluate_daytrade_signal(minute_df: pd.DataFrame, baseline_cum_volumes=None,
     chg_from_open = (current / day_open - 1) * 100
     if not (chg_min <= chg_from_open <= chg_max):
         return None
-    # 거래대금: KIS 누적 거래대금이 있으면 그 값, 없으면 종가×거래량 합산 근사
     if "AcmlAmount" in df.columns and float(df["AcmlAmount"].iloc[-1]) > 0:
         amount = float(df["AcmlAmount"].iloc[-1])
         amount_src = "KIS 누적 거래대금"
@@ -1538,7 +1471,7 @@ def evaluate_daytrade_signal(minute_df: pd.DataFrame, baseline_cum_volumes=None,
     if pd.isna(vwap) or current <= vwap:
         return None
     bars5 = resample_5min(df)
-    if len(bars5) < 7:  # ORB 30분(6봉) + 돌파 봉 최소 1개
+    if len(bars5) < 7:
         return None
     orb_high = float(bars5["High"].iloc[:6].max())
     bb_mid = bars5["Close"].rolling(20).mean()
@@ -1556,7 +1489,6 @@ def evaluate_daytrade_signal(minute_df: pd.DataFrame, baseline_cum_volumes=None,
         if kinds:
             breakout = (kinds, bars5.index[i], float(bars5["Open"].iloc[i]))
     if breakout is None or current <= orb_high and "ORB 돌파" in breakout[0]:
-        # 돌파 후 이미 ORB 고가 아래로 되밀렸으면 무효
         if breakout is None:
             return None
         if "볼린저 상단 돌파" not in breakout[0]:
@@ -1583,7 +1515,6 @@ def evaluate_daytrade_signal(minute_df: pd.DataFrame, baseline_cum_volumes=None,
 
 
 def _session_volume_fraction(now: datetime) -> float:
-    """장중 누적 거래량 비중의 거친 근사(09:00~15:30). RVOL 근사용."""
     pts = [(9 * 60, 0.0), (9 * 60 + 30, 0.25), (10 * 60 + 30, 0.40),
            (12 * 60, 0.55), (14 * 60, 0.70), (15 * 60 + 30, 1.0)]
     t = now.hour * 60 + now.minute
@@ -1601,8 +1532,6 @@ def evaluate_daytrade_approx(current: float, day_open: float, day_high: float,
                              min_rvol: float = 3.0, chg_min: float = 3.0, chg_max: float = 12.0,
                              market_bullish: bool = True,
                              now: datetime = None) -> dict | None:
-    """분봉 미연동 시 근사 평가. VWAP=거래대금/거래량, RVOL은 시간대 비중
-    근사로 나눈 값, 돌파는 '당일 고점 근접'으로 대체한다. 정확하지 않다."""
     now = now or datetime.now()
     if not (current > 0 and day_open > 0 and volume > 0 and avg_daily_volume > 0):
         return None
@@ -1641,16 +1570,6 @@ def evaluate_daytrade_approx(current: float, day_open: float, day_high: float,
     }
 
 
-# --- 박무에 스캐너 (3분봉 거래대금 + 일봉 25일선 + 일봉 쌍바닥 돌파) ---
-# 조건 해석(화면에도 동일하게 표시):
-#  1) 3분봉 거래대금만 분봉 기준: KIS 1분봉을 3분봉으로 집계하고, 가장 최근
-#     '완성된' 3분봉 거래대금이 3억 원 이상. 형성 중인 마지막 3분봉은 제외한다.
-#  2) 25이평선은 일봉 기준: 현재가가 확정 일봉 최근 25일 종가 평균(25일선) 위.
-#     장중이면 오늘 일봉은 미확정이라 제외하고 전일까지의 확정 일봉으로 계산한다.
-#  3) 쌍바닥도 일봉 기준: 최근 120거래일 안에서 비슷한 두 저점(가격 차이 평균
-#     대비 3% 이내, 간격 10~60거래일, 좌우 3일 스윙 저점)이 있고, 두 저점 사이
-#     최고가인 넥라인(평균 저점보다 2~15% 높음)을 최근 5거래일 안에 일봉 종가로
-#     상향 돌파했으며, 현재가도 넥라인 위에 있는 경우.
 BAKMUE_SELL_RULE = ("손절(넥라인 -2%) 도달 시 전량 / +1.5R에서 절반 매도 / 나머지는 "
                     "일봉 종가가 넥라인 또는 25일선 이탈 시 매도 / 최대 10거래일 보유")
 BAKMUE_CONDITION_TEXT = ("조건: 최근 완성 3분봉 거래대금 3억 원 이상(분봉 기준) · 현재가가 "
@@ -1659,12 +1578,8 @@ BAKMUE_CONDITION_TEXT = ("조건: 최근 완성 3분봉 거래대금 3억 원 �
                          "넥라인 위. 장중에는 전일까지 확정 일봉 기준입니다. KIS 분봉이 없으면 "
                          "근사하지 않고 판정 불가로 표시합니다.")
 
-def resample_minute_bars(minute_df: pd.DataFrame, minutes: int) -> pd.DataFrame:
-    """1분봉을 지정 분봉으로 집계한다. Amount는 봉 거래대금(원)이다.
 
-    KIS 누적 거래대금(AcmlAmount)이 있으면 1분봉별 차분으로 봉 거래대금을
-    만들고, 없으면 종가×거래량으로 근사한다. Bars는 집계에 들어간 1분봉 수다.
-    """
+def resample_minute_bars(minute_df: pd.DataFrame, minutes: int) -> pd.DataFrame:
     cols = ["Open", "High", "Low", "Close", "Volume", "Amount", "Bars", "LastTime"]
     if minute_df is None or minute_df.empty or int(minutes) <= 0:
         return pd.DataFrame(columns=cols)
@@ -1679,12 +1594,9 @@ def resample_minute_bars(minute_df: pd.DataFrame, minutes: int) -> pd.DataFrame:
         acml = pd.to_numeric(df["AcmlAmount"], errors="coerce").fillna(0).astype(float)
         bar_amount = acml.diff()
         if len(bar_amount):
-            # 장 시작 봉이면 누적값 자체가 봉 거래대금이지만, 중간부터 받은
-            # 데이터의 첫 봉은 누적 전체가 아니므로 종가×거래량으로 근사한다.
             first_ts = df.index[0]
             bar_amount.iloc[0] = (acml.iloc[0] if (first_ts.hour, first_ts.minute) <= (9, 1)
                                   else approx_amount.iloc[0])
-        # 누적값이 날짜 경계에서 리셋되거나 비정상 차분이 생기면 근사값으로 대체
         df["Amount"] = bar_amount.where(bar_amount >= 0, approx_amount)
     else:
         df["Amount"] = approx_amount
@@ -1698,11 +1610,6 @@ def resample_minute_bars(minute_df: pd.DataFrame, minutes: int) -> pd.DataFrame:
 
 
 def completed_minute_bars(bars: pd.DataFrame, minutes: int) -> pd.DataFrame:
-    """형성 중인 마지막 분봉을 제외한다.
-
-    마지막 봉에 들어간 1분봉 수가 봉 주기보다 적으면 미완성으로 본다.
-    중간 봉의 결측은 그대로 두어 과거 패턴 판정을 막지 않는다.
-    """
     if bars is None or bars.empty:
         return bars
     if int(bars["Bars"].iloc[-1]) < int(minutes):
@@ -1712,16 +1619,6 @@ def completed_minute_bars(bars: pd.DataFrame, minutes: int) -> pd.DataFrame:
 
 def find_daily_double_bottom_breakout(daily_df: pd.DataFrame, lookback: int = 120,
                                       breakout_recent_days: int = 5) -> dict | None:
-    """확정 일봉에서 쌍바닥 넥라인 돌파를 찾는다.
-
-    규칙: 최근 lookback거래일 탐색, 두 저점은 좌우 3일보다 낮거나 같은 스윙
-    저점, 가격 차이 평균 대비 3% 이내, 간격 10~60거래일. 넥라인은 두 저점
-    사이 최고가이며 평균 저점보다 2% 이상 15% 이하 높아야 한다. 첫 저점 전
-    20일 안에 저점보다 3% 이상 높은 고점(하락 구간)이 있어야 하고, 두 번째
-    저점 뒤 돌파 전까지 저점을 0.5% 넘게 깨지 않아야 한다. 돌파는 최근
-    breakout_recent_days거래일 안에서 일봉 종가가 넥라인을 처음 상향 돌파한
-    날이며, 돌파 후 종가가 넥라인 아래로 다시 마감한 적이 없어야 한다.
-    """
     if daily_df is None or len(daily_df) < 80:
         return None
     df = daily_df.sort_index().tail(int(lookback)).copy()
@@ -1792,13 +1689,6 @@ def find_daily_double_bottom_breakout(daily_df: pd.DataFrame, lookback: int = 12
 def evaluate_bakmue_signal(minute_df: pd.DataFrame, daily_df: pd.DataFrame,
                            min_amount_3m: float = 300_000_000,
                            market_bullish: bool = True) -> dict | None:
-    """박무에 조건을 평가한다.
-
-    3분봉 거래대금만 분봉 기준이고, 25일선과 쌍바닥은 일봉 기준이다.
-    장중(15:30 전)에 오늘 일봉이 섞여 있으면 미확정 봉으로 보고 제외해
-    전일까지의 확정 일봉으로 25일선·쌍바닥을 판정한다. 데이터가 부족하면
-    None(판정 불가/조건 미달)을 반환한다.
-    """
     if minute_df is None or len(minute_df) < 3:
         return None
     if daily_df is None or len(daily_df) < 80:
@@ -1818,7 +1708,6 @@ def evaluate_bakmue_signal(minute_df: pd.DataFrame, daily_df: pd.DataFrame,
         if col in daily.columns:
             daily[col] = pd.to_numeric(daily[col], errors="coerce")
     daily = daily.dropna(subset=["High", "Low", "Close"])
-    # 장중 오늘 일봉은 종가가 확정되지 않았으므로 제외(전일 확정 일봉 기준)
     if len(daily) and daily.index[-1].date() == minute_last.date() \
             and (minute_last.hour, minute_last.minute) < (15, 30):
         daily = daily.iloc[:-1]
@@ -1831,8 +1720,6 @@ def evaluate_bakmue_signal(minute_df: pd.DataFrame, daily_df: pd.DataFrame,
     if pattern is None or current <= pattern["neckline"]:
         return None
     entry_limit = round_to_krx_tick(current * 1.003)
-    # 손절은 일봉 넥라인 -2%(돌파 실패 기준). 진입 대비 손절폭이 0.7~6% 밖이면
-    # 넥라인에서 너무 멀어 추격이 되거나 너무 가까워 제외한다.
     stop_loss = round_to_krx_tick(pattern["neckline"] * 0.98)
     risk_per_share = entry_limit - stop_loss
     if risk_per_share <= 0 or not (0.007 <= risk_per_share / entry_limit <= 0.06):
@@ -1866,8 +1753,8 @@ def evaluate_bakmue_signal(minute_df: pd.DataFrame, daily_df: pd.DataFrame,
         "sell_rule": BAKMUE_SELL_RULE,
     }
 
+
 def collect_entry_markers(df: pd.DataFrame, market_name: str = "KOSPI", index_dict: dict = None, use_market_filter: bool = False, vp_lookback: int = 120, cooldown_days: int = 5, sensitivity: str = "보통", include_sell: bool = True, hold_days: int = 5):
-    """남은 두 스캐너(반등초입·차트모양) 기준 진입/매도 마커."""
     markers = []
     if df is None or len(df) < 65:
         return markers
@@ -1989,7 +1876,6 @@ def render_mts_lightweight_chart(df: pd.DataFrame, market_name: str = "KOSPI", i
                 t_key = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]}"
                 frgn_map[t_key] = int(pd.to_numeric(ir.get("frgn_ntby_qty", 0), errors="coerce") or 0)
                 orgn_map[t_key] = int(pd.to_numeric(ir.get("orgn_ntby_qty", 0), errors="coerce") or 0)
-    # 수급은 일별 데이터라 분봉 시간축에는 붙이지 않는다(아래 수급 표로 표시)
     has_supply = (not intraday) and show_supply_opt and (len(frgn_map) > 0 or len(orgn_map) > 0)
 
     candles, buy_vols, sell_vols = [], [], []
@@ -2000,7 +1886,6 @@ def render_mts_lightweight_chart(df: pd.DataFrame, market_name: str = "KOSPI", i
     frgn_d, orgn_d = [], []
 
     for ts, row in df.iterrows():
-        # 분봉은 KST 벽시계 시각이 축에 그대로 보이도록 naive 시각을 UTC epoch로 넘긴다
         t_str = int(calendar.timegm(ts.timetuple())) if intraday else ts.strftime("%Y-%m-%d")
         time_labels[str(t_str)] = ts.strftime("%m/%d %H:%M") if intraday else t_str
         o, h, l, c, v = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"]), float(row["Volume"])
@@ -2030,7 +1915,6 @@ def render_mts_lightweight_chart(df: pd.DataFrame, market_name: str = "KOSPI", i
         else:
             orgn_d.append({"time": t_str})
 
-    # 진입/매도 마커는 일봉 신호 기준이라 분봉 차트에는 표시하지 않는다
     all_pos_markers = collect_entry_markers(df, market_name=market_name, index_dict=index_dict, use_market_filter=False, vp_lookback=120, cooldown_days=5, sensitivity=sensitivity, include_sell=show_sell, hold_days=5) if ((show_entry or show_sell) and not intraday) else []
     markers = [m for m in all_pos_markers if (m["position"] == "belowBar" and show_entry) or (m["position"] == "aboveBar" and show_sell)]
     rsi_markers, macd_markers, stoch_markers, adx_markers = collect_indicator_markers(df, intraday=intraday) if show_ind_arrows else ([], [], [], [])
@@ -2236,11 +2120,6 @@ MINUTE_TIMEFRAMES = {"1분": 1, "3분": 3, "5분": 5, "15분": 15, "60분": 60}
 
 
 def fetch_chart_minute_bars(code: str, daily_df: pd.DataFrame, minutes: int) -> pd.DataFrame:
-    """차트용 1분봉을 모은다. 긴 분봉일수록 이평 계산용으로 과거일을 더 받는다.
-
-    오늘 분봉이 없으면(휴장/장 시작 전) 가장 최근 거래일 분봉을 쓴다.
-    KIS 키가 없으면 빈 DataFrame을 반환해 화면에 데이터 없음으로 표시한다.
-    """
     if not (KIS_APP_KEY and KIS_APP_SECRET):
         return pd.DataFrame()
     needed_days = {1: 1, 3: 1, 5: 2, 15: 3, 60: 10}.get(int(minutes), 1)
@@ -2549,7 +2428,6 @@ if run_unified_btn:
                 prog.progress((idx + 1) / max(1, len(candidates)), text=f"단타 스캔 ({idx+1}/{len(candidates)}): {d_name} (지수 하락, 건너뜀)")
                 continue
             try:
-                # 사전 필터: 상장목록 시가/현재가로 +3~+12% 밖이면 분봉 호출 생략
                 lst_close = float(row["Close"]) if "Close" in row and pd.notna(row["Close"]) else 0
                 lst_open = float(row["Open"]) if "Open" in row and pd.notna(row["Open"]) else 0
                 if lst_close > 0 and lst_open > 0 and not (3.0 <= (lst_close / lst_open - 1) * 100 <= 12.0):
@@ -2643,8 +2521,6 @@ if run_unified_btn:
                 prog.progress((idx + 1) / max(1, len(candidates)), text=f"박무에 스캔 ({idx+1}/{len(candidates)}): {b_name} (지수 하락, 건너뜀)")
                 continue
             try:
-                # 3분봉 거래대금만 분봉이 필요해 최근 구간만 조회하고,
-                # 25일선·쌍바닥은 일봉(약 400일)으로 판정한다.
                 minute_df = fetch_kis_minute_bars_cached(
                     b_code, datetime.now().strftime("%Y%m%d"),
                     datetime.now().strftime("%H%M%S"), max_calls=2)
@@ -2894,7 +2770,7 @@ elif st.session_state["current_page"] == "scanner":
         else:
             st.info(f"[{u_label}] 조건에 맞는 종목이 없습니다. (유동성 필터 또는 조건 미달)")
 
-# ==================== [3] 개별 종목 상세 화면 (백테스트 3종 제거) ====================
+# ==================== [3] 개별 종목 상세 화면 ====================
 if st.session_state["current_page"] == "detail" or (
     st.session_state["current_page"] == "scanner" and st.session_state["unified_results"] is not None and not st.session_state["unified_results"].empty
 ):
