@@ -24,8 +24,6 @@ except ImportError:
     WS_AVAILABLE = False
 
 # 1. 페이지 기본 설정
-# 사이드바는 auto 대신 collapsed로 고정한다. auto는 화면 폭 판정에 따라
-# 초기 상태가 달라져 모바일 첫 접속에서 접힘이 불안정할 수 있다.
 st.set_page_config(
     page_title="한국 주식 통합 분석기 (모바일 MTS + Supabase 영구저장)",
     page_icon="📈",
@@ -207,7 +205,7 @@ def get_kis_access_token():
     try:
         url = f"{KIS_BASE_URL}/oauth2/tokenP"
         headers = {"content-type": "application/json; charset=utf-8"}
-        body = {"grant_type": "client_credentials", "appkey": KIS_APP_KEY, "appsecret": KIS_APP_SECRET}
+        body = {"grant_type": "client_credentials", "appkey": KIS_APP_KEY, "secretkey": KIS_APP_SECRET}
         res = requests.post(url, headers=headers, data=json.dumps(body), timeout=5)
         res.raise_for_status()
         data = res.json()
@@ -266,7 +264,6 @@ def fetch_kis_investor_df(code: str) -> pd.DataFrame:
 
 
 def normalize_investor_df(inv_df: pd.DataFrame) -> pd.DataFrame:
-    """KIS 수급 원본을 날짜 오름차순의 숫자 표로 정리한다."""
     cols = ["Date", "Close", "PersonalQty", "ForeignQty", "InstitutionQty",
             "PersonalAmount", "ForeignAmount", "InstitutionAmount"]
     if inv_df is None or inv_df.empty or "stck_bsop_date" not in inv_df.columns:
@@ -286,7 +283,6 @@ def normalize_investor_df(inv_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def summarize_investor_flow(inv_df: pd.DataFrame) -> dict:
-    """최신일 값과 최근 5/20영업일 합계를 반환한다. 데이터가 없으면 available=False."""
     d = normalize_investor_df(inv_df)
     if d.empty:
         return {"available": False, "available_days": 0, "table": d}
@@ -326,8 +322,45 @@ def _fmt_signed_eok(v) -> str:
     return "데이터 없음" if v is None else f"{float(v) / 1e8:+,.1f}억원"
 
 
+def calc_investor_avg_prices(inv_df: pd.DataFrame) -> dict:
+    """최근 1주(5일) / 1개월(22일) / 3개월(65일) 순매수와 순매수일 종가 가중 평균단가(추정)."""
+    periods = [("1주(5일)", 5), ("1개월(22일)", 22), ("3개월(65일)", 65)]
+    d = normalize_investor_df(inv_df)
+    if d.empty:
+        return {
+            "rows": [
+                {"기간": lbl, "개인 순매수(주)": None, "외인 순매수(주)": None,
+                 "외인 추정 평균단가": None, "기관 순매수(주)": None,
+                 "기관 추정 평균단가": None, "반영일수": 0}
+                for lbl, _ in periods
+            ],
+            "available_days": 0,
+        }
+
+    def _avg_buy(sub: pd.DataFrame, col: str):
+        buy_sub = sub[(sub[col] > 0) & (sub["Close"] > 0)]
+        qty_sum = float(buy_sub[col].sum())
+        if qty_sum <= 0:
+            return None
+        return round_to_krx_tick(float((buy_sub["Close"] * buy_sub[col]).sum()) / qty_sum)
+
+    rows = []
+    for lbl, n_days in periods:
+        sub = d.tail(n_days)
+        rows.append({
+            "기간": lbl,
+            "개인 순매수(주)": int(sub["PersonalQty"].sum(skipna=True)),
+            "외인 순매수(주)": int(sub["ForeignQty"].sum(skipna=True)),
+            "외인 추정 평균단가": _avg_buy(sub, "ForeignQty"),
+            "기관 순매수(주)": int(sub["InstitutionQty"].sum(skipna=True)),
+            "기관 추정 평균단가": _avg_buy(sub, "InstitutionQty"),
+            "반영일수": len(sub),
+        })
+    return {"rows": rows, "available_days": len(d)}
+
+
 def render_investor_flow_section(inv_df: pd.DataFrame):
-    """상세 차트 아래에 항상 보이는 외국인·기관·개인 수급 표 + 추정 평균단가 표."""
+    """상세 차트 아래에 항상 보이는 외국인·기관·개인 수급 표 + 1주/1개월/3개월 평균단가 표."""
     st.markdown("#### 👥 외국인·기관·개인 수급 (순매수)")
     summary = summarize_investor_flow(inv_df)
     if not summary["available"]:
@@ -344,7 +377,7 @@ def render_investor_flow_section(inv_df: pd.DataFrame):
         col.metric(f"{label} 최신일 순매수", _fmt_signed_qty(item["qty"]),
                    _fmt_signed_eok(item["amount"]) if item["amount"] is not None else None)
 
-    st.markdown("##### 📐 기간별 외인·기관 추정 평균단가 (순매수 가중평균)")
+    st.markdown("##### 📐 기간별 외인·기관 추정 평균단가 (1주 · 1개월 · 3개월)")
     avg_info = calc_investor_avg_prices(inv_df)
     avg_df = pd.DataFrame(avg_info["rows"])
     st.dataframe(
@@ -359,6 +392,8 @@ def render_investor_flow_section(inv_df: pd.DataFrame):
             "기관 추정 평균단가": st.column_config.NumberColumn("기관 추정 평균단가", format="%,d"),
         },
     )
+    if avg_info["available_days"] < 65:
+        st.caption(f"※ KIS 일별 응답이 최근 {avg_info['available_days']}거래일치만 제공되어 3개월 구간은 보유 데이터 범위로 집계되었습니다.")
 
     sum_rows = []
     for label in ["외국인", "기관", "개인"]:
@@ -412,7 +447,7 @@ def _parse_kis_minute_rows(rows) -> pd.DataFrame:
 
 
 def fetch_kis_minute_bars(code: str, target_date: str = None, end_time: str = "153000",
-                          max_calls: int = 16) -> pd.DataFrame:
+                          max_calls: int = 8) -> pd.DataFrame:
     token = get_kis_access_token()
     if not token:
         return pd.DataFrame()
@@ -455,7 +490,10 @@ def fetch_kis_minute_bars(code: str, target_date: str = None, end_time: str = "1
             res = requests.get(url, headers=headers, params=params, timeout=5)
             if res.status_code != 200:
                 break
-            rows = res.json().get("output2", []) or []
+            payload = res.json()
+            if str(payload.get("rt_cd", "0")) != "0":
+                break
+            rows = payload.get("output2", []) or []
         except Exception:
             break
         if not rows:
@@ -480,48 +518,11 @@ def fetch_kis_minute_bars(code: str, target_date: str = None, end_time: str = "1
     return df
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def fetch_kis_minute_bars_cached(code: str, target_date: str, end_time: str,
-                                 max_calls: int = 16) -> pd.DataFrame:
+                                 max_calls: int = 8) -> pd.DataFrame:
     return fetch_kis_minute_bars(code, target_date=target_date, end_time=end_time,
                                  max_calls=max_calls)
-
-
-def calc_investor_avg_prices(inv_df: pd.DataFrame) -> dict:
-    """최근 5/20영업일 순매수와 순매수일 종가 가중 평균단가(추정)."""
-    periods = [("1주(5일)", 5), ("1개월(20일)", 20)]
-    d = normalize_investor_df(inv_df)
-    if d.empty:
-        return {
-            "rows": [
-                {"기간": lbl, "개인 순매수(주)": None, "외인 순매수(주)": None,
-                 "외인 추정 평균단가": None, "기관 순매수(주)": None,
-                 "기관 추정 평균단가": None, "반영일수": 0}
-                for lbl, _ in periods
-            ],
-            "available_days": 0,
-        }
-
-    def _avg_buy(sub: pd.DataFrame, col: str):
-        buy_sub = sub[(sub[col] > 0) & (sub["Close"] > 0)]
-        qty_sum = float(buy_sub[col].sum())
-        if qty_sum <= 0:
-            return None
-        return round_to_krx_tick(float((buy_sub["Close"] * buy_sub[col]).sum()) / qty_sum)
-
-    rows = []
-    for lbl, n_days in periods:
-        sub = d.tail(n_days)
-        rows.append({
-            "기간": lbl,
-            "개인 순매수(주)": int(sub["PersonalQty"].sum(skipna=True)),
-            "외인 순매수(주)": int(sub["ForeignQty"].sum(skipna=True)),
-            "외인 추정 평균단가": _avg_buy(sub, "ForeignQty"),
-            "기관 순매수(주)": int(sub["InstitutionQty"].sum(skipna=True)),
-            "기관 추정 평균단가": _avg_buy(sub, "InstitutionQty"),
-            "반영일수": len(sub),
-        })
-    return {"rows": rows, "available_days": len(d)}
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -2120,11 +2121,15 @@ MINUTE_TIMEFRAMES = {"1분": 1, "3분": 3, "5분": 5, "15분": 15, "60분": 60}
 
 
 def fetch_chart_minute_bars(code: str, daily_df: pd.DataFrame, minutes: int) -> pd.DataFrame:
+    """장중에는 당일 분봉, 장외/휴장일에는 최근 영업일 일별분봉(FHKST03010230)을 우선 조회한다."""
     if not (KIS_APP_KEY and KIS_APP_SECRET):
         return pd.DataFrame()
-    needed_days = {1: 1, 3: 1, 5: 2, 15: 3, 60: 10}.get(int(minutes), 1)
-    today_str = datetime.now().strftime("%Y%m%d")
-    candidates = [today_str]
+    now = datetime.now()
+    now_hm = now.hour * 100 + now.minute
+    is_market_hours = (now.weekday() < 5) and (900 <= now_hm <= 1535)
+    needed_days = {1: 1, 3: 1, 5: 2, 15: 3, 60: 5}.get(int(minutes), 1)
+    today_str = now.strftime("%Y%m%d")
+    candidates = [today_str] if is_market_hours else []
     if daily_df is not None and not daily_df.empty:
         for ts in reversed(daily_df.index):
             d_str = pd.Timestamp(ts).strftime("%Y%m%d")
@@ -2134,10 +2139,10 @@ def fetch_chart_minute_bars(code: str, daily_df: pd.DataFrame, minutes: int) -> 
     for d_str in candidates:
         if len(frames) >= needed_days:
             break
-        is_today = d_str == today_str
-        end_time = datetime.now().strftime("%H%M%S") if is_today else "153000"
+        is_today = (d_str == today_str) and is_market_hours
+        end_time = now.strftime("%H%M%S") if is_today else "153000"
         part = fetch_kis_minute_bars_cached(code, d_str, end_time,
-                                            max_calls=16 if is_today else 6)
+                                            max_calls=8 if is_today else 4)
         if part is not None and not part.empty:
             frames.append(part)
     if not frames:
